@@ -79,6 +79,14 @@ impl EventBatch {
         self.events.len()
     }
 
+    /// Count pending events from one collector without exposing the queue.
+    pub fn pending_count_for_source(&self, source: &str) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.source == source)
+            .count()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
@@ -218,6 +226,7 @@ mod tests {
 
         assert!(batch.flush(&mut connection, "batch-pending").is_err());
         assert_eq!(batch.len(), 2);
+        assert_eq!(batch.pending_count_for_source("batch-test"), 2);
 
         let run = get_run(&connection, "batch-pending")
             .expect("run should remain readable")
@@ -233,6 +242,31 @@ mod tests {
         batch.push(event("one", 101)).expect("event should queue");
         assert!(batch.push(event("two", 102)).is_err());
         assert_eq!(batch.len(), 1);
+    }
+
+    #[test]
+    fn partial_batch_flush_commits_pending_events_and_clears_the_batch() {
+        let mut connection = initialize(":memory:").expect("database should initialize");
+        start_run(&mut connection, "batch-partial");
+
+        let mut batch = EventBatch::new(4).expect("capacity should be valid");
+        let mut pending = event("partial", 101);
+        pending.source = "windows_process_watch".to_string();
+        batch.push(pending).expect("event should queue");
+
+        assert_eq!(batch.pending_count_for_source("windows_process_watch"), 1);
+        let committed = batch
+            .flush(&mut connection, "batch-partial")
+            .expect("partial shutdown flush should commit");
+        assert_eq!(committed.len(), 1);
+        assert_eq!(batch.pending_count_for_source("windows_process_watch"), 0);
+        assert!(batch.is_empty());
+
+        let run = get_run(&connection, "batch-partial")
+            .expect("run should be readable")
+            .expect("run should exist");
+        assert_eq!(run.events.len(), 1);
+        assert_eq!(run.events[0].event_id, "partial");
     }
 
     #[test]

@@ -176,6 +176,86 @@ enum NetworkPersistOutcome {
 }
 
 #[cfg(windows)]
+const WATCH_EVENT_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WatchBatchStats {
+    network_events_saved: u64,
+    filesystem_changes_saved: u64,
+}
+
+#[cfg(windows)]
+fn flush_watch_event_batch(
+    connection: &mut rusqlite::Connection,
+    run_id: &str,
+    batch: &mut storage::batch::EventBatch,
+    passport: &mut analysis::PassportAccumulator,
+    stats: &mut WatchBatchStats,
+) -> Result<usize, String> {
+    let committed = batch
+        .flush(connection, run_id)
+        .map_err(|error| format!("Could not flush event batch: {error}"))?;
+    let count = committed.len();
+
+    for event in committed {
+        if event.subject != "watch_summary" {
+            passport.observe(&event);
+        }
+        match event.source.as_str() {
+            "windows_network_watch" if event.subject != "watch_summary" => {
+                stats.network_events_saved = stats.network_events_saved.saturating_add(1);
+            }
+            "windows_filesystem_watch" if event.subject != "watch_summary" => {
+                stats.filesystem_changes_saved = stats.filesystem_changes_saved.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(count)
+}
+
+#[cfg(windows)]
+fn flush_watch_event_batch_with_retry(
+    connection: &mut rusqlite::Connection,
+    run_id: &str,
+    batch: &mut storage::batch::EventBatch,
+    passport: &mut analysis::PassportAccumulator,
+    stats: &mut WatchBatchStats,
+) -> Result<usize, String> {
+    match flush_watch_event_batch(connection, run_id, batch, passport, stats) {
+        Ok(count) => Ok(count),
+        Err(first_error) => {
+            match flush_watch_event_batch(connection, run_id, batch, passport, stats) {
+                Ok(count) => Ok(count),
+                Err(retry_error) => Err(format!(
+                    "{first_error}; shutdown retry also failed: {retry_error}"
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn enqueue_watch_event(
+    connection: &mut rusqlite::Connection,
+    run_id: &str,
+    batch: &mut storage::batch::EventBatch,
+    event: model::RuntimeEvent,
+    passport: &mut analysis::PassportAccumulator,
+    stats: &mut WatchBatchStats,
+) -> Result<(), String> {
+    batch
+        .push(event)
+        .map_err(|error| format!("Could not queue runtime event: {error}"))?;
+    if batch.is_full() {
+        flush_watch_event_batch(connection, run_id, batch, passport, stats)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn cached_process_for_disconnect(
     operation: collectors::windows_network::NetworkOperation,
     flow_key: &NetworkFlowKey,
@@ -199,9 +279,11 @@ fn persist_network_observation(
     ignored_pids_until: &mut HashMap<u32, Instant>,
     unresolved_pids_until: &mut HashMap<u32, Instant>,
     flow_targets: &mut HashMap<NetworkFlowKey, TrackedNetworkFlow>,
+    event_batch: &mut storage::batch::EventBatch,
     connection: &mut rusqlite::Connection,
     passport: &mut analysis::PassportAccumulator,
     sequence: &mut u64,
+    batch_stats: &mut WatchBatchStats,
 ) -> Result<NetworkPersistOutcome, String> {
     use collectors::windows_network::{endpoint, NetworkOperation};
 
@@ -342,9 +424,15 @@ fn persist_network_observation(
         sensitivity: model::Sensitivity::SystemMetadata,
     };
 
-    storage::append_event(connection, run_id, &runtime_event).map_err(|error| error.to_string())?;
     *sequence = next_sequence;
-    passport.observe(&runtime_event);
+    enqueue_watch_event(
+        connection,
+        run_id,
+        event_batch,
+        runtime_event,
+        passport,
+        batch_stats,
+    )?;
 
     match observation.operation {
         NetworkOperation::Connect | NetworkOperation::Reconnect => println!(
@@ -384,10 +472,11 @@ fn drain_network_queue(
     ignored_pids_until: &mut HashMap<u32, Instant>,
     unresolved_pids_until: &mut HashMap<u32, Instant>,
     flow_targets: &mut HashMap<NetworkFlowKey, TrackedNetworkFlow>,
+    event_batch: &mut storage::batch::EventBatch,
     connection: &mut rusqlite::Connection,
     passport: &mut analysis::PassportAccumulator,
     sequence: &mut u64,
-    network_events_saved: &mut u64,
+    batch_stats: &mut WatchBatchStats,
     network_events_filtered: &mut u64,
     network_attribution_failures: &mut u64,
     first_attribution_error: &mut Option<String>,
@@ -418,13 +507,13 @@ fn drain_network_queue(
                             ignored_pids_until,
                             unresolved_pids_until,
                             flow_targets,
+                            event_batch,
                             connection,
                             passport,
                             sequence,
+                            batch_stats,
                         )? {
-                            NetworkPersistOutcome::Saved => {
-                                *network_events_saved = (*network_events_saved).saturating_add(1);
-                            }
+                            NetworkPersistOutcome::Saved => {}
                             NetworkPersistOutcome::Filtered => {
                                 *network_events_filtered =
                                     (*network_events_filtered).saturating_add(1);
@@ -535,13 +624,16 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     let mut active = BTreeMap::<u32, ActiveProcess>::new();
     let mut passport = analysis::PassportAccumulator::default();
     let mut sequence = 0_u64;
-    let mut network_events_saved = 0_u64;
     let mut network_events_filtered = 0_u64;
     let mut network_attribution_failures = 0_u64;
     let mut first_attribution_error = None;
     let mut ignored_pids_until = HashMap::<u32, Instant>::new();
     let mut unresolved_pids_until = HashMap::<u32, Instant>::new();
     let mut flow_targets = HashMap::<NetworkFlowKey, TrackedNetworkFlow>::new();
+    let mut event_batch = storage::batch::EventBatch::new(storage::batch::DEFAULT_EVENT_BATCH_SIZE)
+        .map_err(|error| error.to_string())?;
+    let mut batch_stats = WatchBatchStats::default();
+    let mut last_batch_flush = Instant::now();
 
     for event in initial_events {
         active.insert(
@@ -583,7 +675,6 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     let watch_started = Instant::now();
 
     let mut process_event_queue_stopped = false;
-    let mut process_events_persistence_failures = 0_usize;
     let mut process_events_unclassified = 0_usize;
     let mut stop_reason: Option<&'static str> = None;
     let mut network_error = None;
@@ -597,6 +688,17 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
             {
                 stop_reason = Some("duration elapsed");
                 stop_requested.store(true, Ordering::SeqCst);
+            }
+
+            if last_batch_flush.elapsed() >= WATCH_EVENT_BATCH_FLUSH_INTERVAL {
+                flush_watch_event_batch(
+                    &mut connection,
+                    &run_id,
+                    &mut event_batch,
+                    &mut passport,
+                    &mut batch_stats,
+                )?;
+                last_batch_flush = Instant::now();
             }
 
             loop {
@@ -626,10 +728,11 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                 &mut ignored_pids_until,
                 &mut unresolved_pids_until,
                 &mut flow_targets,
+                &mut event_batch,
                 &mut connection,
                 &mut passport,
                 &mut sequence,
-                &mut network_events_saved,
+                &mut batch_stats,
                 &mut network_events_filtered,
                 &mut network_attribution_failures,
                 &mut first_attribution_error,
@@ -697,15 +800,15 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                         &event,
                         depth,
                     );
-                    if let Err(error) =
-                        storage::append_event(&mut connection, &run_id, &runtime_event)
-                    {
-                        process_events_persistence_failures =
-                            process_events_persistence_failures.saturating_add(1);
-                        return Err(error.to_string());
-                    }
-
                     sequence = next_sequence;
+                    enqueue_watch_event(
+                        &mut connection,
+                        &run_id,
+                        &mut event_batch,
+                        runtime_event,
+                        &mut passport,
+                        &mut batch_stats,
+                    )?;
                     active.insert(
                         event.process_id,
                         ActiveProcess {
@@ -714,7 +817,6 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                             parent_pid: Some(event.parent_process_id).filter(|parent| *parent != 0),
                         },
                     );
-                    passport.observe(&runtime_event);
 
                     println!(
                         "  + process started: {} (PID {}, depth {})",
@@ -752,17 +854,16 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                         previous.depth,
                         relationship,
                     );
-                    if let Err(error) =
-                        storage::append_event(&mut connection, &run_id, &runtime_event)
-                    {
-                        process_events_persistence_failures =
-                            process_events_persistence_failures.saturating_add(1);
-                        return Err(error.to_string());
-                    }
-
                     sequence = next_sequence;
+                    enqueue_watch_event(
+                        &mut connection,
+                        &run_id,
+                        &mut event_batch,
+                        runtime_event,
+                        &mut passport,
+                        &mut batch_stats,
+                    )?;
                     active.remove(&event.process_id);
-                    passport.observe(&runtime_event);
 
                     println!(
                         "  - process exited: {} (PID {}, exit status {})",
@@ -793,10 +894,7 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     }
 
     let process_event_drops = watcher.stop_event_collection();
-    let process_events_not_persisted_at_stop = receiver
-        .try_iter()
-        .count()
-        .saturating_add(process_events_persistence_failures);
+    let process_events_queued_at_stop = receiver.try_iter().count();
 
     if let Err(error) = network_watcher.stop() {
         if network_error.is_none() {
@@ -813,10 +911,11 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
         &mut ignored_pids_until,
         &mut unresolved_pids_until,
         &mut flow_targets,
+        &mut event_batch,
         &mut connection,
         &mut passport,
         &mut sequence,
-        &mut network_events_saved,
+        &mut batch_stats,
         &mut network_events_filtered,
         &mut network_attribution_failures,
         &mut first_attribution_error,
@@ -834,6 +933,22 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
         }
     }
 
+    if let Err(message) = flush_watch_event_batch_with_retry(
+        &mut connection,
+        &run_id,
+        &mut event_batch,
+        &mut passport,
+        &mut batch_stats,
+    ) {
+        if network_error.is_none() {
+            network_error = Some(message);
+        }
+    }
+    let process_events_not_persisted_at_stop = process_events_queued_at_stop
+        .saturating_add(event_batch.pending_count_for_source("windows_process_watch"));
+    let network_events_pending_at_stop =
+        event_batch.pending_count_for_source("windows_network_watch");
+
     let network_diagnostics = network_watcher.diagnostics();
     if network_error.is_none() {
         network_error = network_diagnostics.stream_error.clone();
@@ -842,74 +957,102 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     let stop_reason = stop_reason.unwrap_or("stopped by user");
     let ended_at_ms = current_unix_ms()?;
     let queue_dropped_events = network_watcher.dropped_events();
-    let network_events_accounted = network_events_saved
+    let network_events_accounted = batch_stats
+        .network_events_saved
         .saturating_add(network_events_filtered)
         .saturating_add(network_attribution_failures);
     let network_coverage_complete = queue_dropped_events == 0
         && network_diagnostics.incomplete_tcp_events == 0
         && network_attribution_failures == 0
         && network_events_accounted == network_diagnostics.observations_enqueued
+        && network_events_pending_at_stop == 0
         && network_error.is_none();
-    let network_summary_sequence = sequence
-        .checked_add(1)
-        .ok_or_else(|| "Network event sequence exhausted.".to_string())?;
-    let network_summary = model::RuntimeEvent {
-        id: run_event_id(&run_id, network_summary_sequence),
-        timestamp_ms: ended_at_ms,
-        event_type: model::EventType::NetworkWatchSummary,
-        process: model::ProcessIdentity {
-            pid,
-            executable: application.clone(),
-            command_line: None,
-            parent_pid: None,
-        },
-        subject: "watch_summary".to_string(),
-        target: None,
-        metadata: serde_json::json!({
-            "root_pid": pid,
-            "raw_events_seen": network_diagnostics.raw_events_seen,
-            "tcp_events_decoded": network_diagnostics.tcp_events_decoded,
-            "other_events_decoded": network_diagnostics.other_events_decoded,
-            "unsupported_tcp_operations": network_diagnostics.unsupported_tcp_operations,
-            "incomplete_tcp_events": network_diagnostics.incomplete_tcp_events,
-            "observations_enqueued": network_diagnostics.observations_enqueued,
-            "events_saved": network_events_saved,
-            "events_filtered_outside_process_tree": network_events_filtered,
-            "events_with_unverified_attribution": network_attribution_failures,
-            "queue_dropped_events": queue_dropped_events,
-            "stream_error_present": network_error.is_some(),
-            "coverage_basis": "TraceFact queue and persistence accounting; not a guarantee of complete OS-level event delivery",
-            "coverage_complete": network_coverage_complete
-        }),
-        source: "windows_network_watch".to_string(),
-        sensitivity: model::Sensitivity::SystemMetadata,
-    };
-    if let Err(error) = storage::append_event(&mut connection, &run_id, &network_summary) {
-        if network_error.is_none() {
-            network_error = Some(format!("Could not save network coverage summary: {error}"));
-        }
-    } else {
+    if event_batch.is_empty() {
+        let network_summary_sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| "Network event sequence exhausted.".to_string())?;
+        let network_summary = model::RuntimeEvent {
+            id: run_event_id(&run_id, network_summary_sequence),
+            timestamp_ms: ended_at_ms,
+            event_type: model::EventType::NetworkWatchSummary,
+            process: model::ProcessIdentity {
+                pid,
+                executable: application.clone(),
+                command_line: None,
+                parent_pid: None,
+            },
+            subject: "watch_summary".to_string(),
+            target: None,
+            metadata: serde_json::json!({
+                "root_pid": pid,
+                "raw_events_seen": network_diagnostics.raw_events_seen,
+                "tcp_events_decoded": network_diagnostics.tcp_events_decoded,
+                "other_events_decoded": network_diagnostics.other_events_decoded,
+                "unsupported_tcp_operations": network_diagnostics.unsupported_tcp_operations,
+                "incomplete_tcp_events": network_diagnostics.incomplete_tcp_events,
+                "observations_enqueued": network_diagnostics.observations_enqueued,
+                "events_saved": batch_stats.network_events_saved,
+                "events_filtered_outside_process_tree": network_events_filtered,
+                "events_with_unverified_attribution": network_attribution_failures,
+                "queue_dropped_events": queue_dropped_events,
+                "events_pending_at_stop": network_events_pending_at_stop,
+                "stream_error_present": network_error.is_some(),
+                "batch_capacity": storage::batch::DEFAULT_EVENT_BATCH_SIZE,
+                "batch_flush_interval_ms": WATCH_EVENT_BATCH_FLUSH_INTERVAL.as_millis(),
+                "coverage_basis": "TraceFact queue and persistence accounting; not a guarantee of complete OS-level event delivery",
+                "coverage_complete": network_coverage_complete
+            }),
+            source: "windows_network_watch".to_string(),
+            sensitivity: model::Sensitivity::SystemMetadata,
+        };
         sequence = network_summary_sequence;
-    }
+        enqueue_watch_event(
+            &mut connection,
+            &run_id,
+            &mut event_batch,
+            network_summary,
+            &mut passport,
+            &mut batch_stats,
+        )?;
 
-    let summary_sequence = sequence
-        .checked_add(1)
-        .ok_or_else(|| "Process event sequence exhausted.".to_string())?;
-    let process_summary = build_process_watch_summary_event(
-        &run_id,
-        summary_sequence,
-        pid,
-        ended_at_ms,
-        process_event_drops,
-        process_events_not_persisted_at_stop,
-        process_events_unclassified,
-    );
-    if let Err(error) = storage::append_event(&mut connection, &run_id, &process_summary) {
-        if network_error.is_none() {
-            network_error = Some(format!("Could not save process watch summary: {error}"));
-        }
-    } else {
+        let summary_sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| "Process event sequence exhausted.".to_string())?;
+        let process_summary = build_process_watch_summary_event(
+            &run_id,
+            summary_sequence,
+            pid,
+            ended_at_ms,
+            process_event_drops,
+            process_events_not_persisted_at_stop,
+            process_events_unclassified,
+        );
         sequence = summary_sequence;
+        enqueue_watch_event(
+            &mut connection,
+            &run_id,
+            &mut event_batch,
+            process_summary,
+            &mut passport,
+            &mut batch_stats,
+        )?;
+
+        if let Err(message) = flush_watch_event_batch_with_retry(
+            &mut connection,
+            &run_id,
+            &mut event_batch,
+            &mut passport,
+            &mut batch_stats,
+        ) {
+            if network_error.is_none() {
+                network_error = Some(message);
+            }
+        }
+    } else if network_error.is_none() {
+        network_error = Some(format!(
+            "{} events remained buffered after the final flush attempt.",
+            event_batch.len()
+        ));
     }
 
     let terminal_status = if network_error.is_some() {
@@ -932,8 +1075,11 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     println!();
     println!("Watch finished: {stop_reason}");
     println!("  Status:               {terminal_status}");
-    println!("  Events saved:         {sequence}");
-    println!("  Network events saved: {network_events_saved}");
+    println!("  Event sequence reached: {sequence}");
+    println!(
+        "  Network events committed: {}",
+        batch_stats.network_events_saved
+    );
     println!("  Network events filtered: {network_events_filtered}");
     println!("  Network events with unverified attribution: {network_attribution_failures}");
     if let Some(message) = &first_attribution_error {
@@ -958,7 +1104,7 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     );
     println!("  Active at stop:       {}", active.len());
 
-    if network_events_saved == 0 {
+    if batch_stats.network_events_saved == 0 {
         println!();
         println!("Network collector diagnostics");
         println!(
@@ -1181,6 +1327,7 @@ fn filesystem_watch_summary_event(
     root: &std::path::Path,
     inventory: &collectors::windows_filesystem::InitialInventory,
     dropped_events: usize,
+    unprocessed_events_at_stop: usize,
     notification_error_present: bool,
     filesystem_coverage_requires_review: bool,
 ) -> model::RuntimeEvent {
@@ -1200,6 +1347,7 @@ fn filesystem_watch_summary_event(
             "operation": "watch_summary",
             "watch_root": root.to_string_lossy(),
             "notification_queue_dropped": dropped_events,
+            "unprocessed_notifications_at_stop": unprocessed_events_at_stop,
             "notification_error_present": notification_error_present,
             "filesystem_coverage_requires_review": filesystem_coverage_requires_review,
             "initial_inventory_entries": inventory.entries.len(),
@@ -1258,8 +1406,10 @@ fn persist_filesystem_notification(
     run_id: &str,
     started_at_ms: i64,
     connection: &mut rusqlite::Connection,
+    event_batch: &mut storage::batch::EventBatch,
     passport: &mut analysis::PassportAccumulator,
     sequence: &mut u64,
+    batch_stats: &mut WatchBatchStats,
     filesystem_coverage_requires_review: &mut bool,
 ) -> Result<usize, String> {
     let mut saved = 0_usize;
@@ -1271,12 +1421,17 @@ fn persist_filesystem_notification(
         // individual changes. Store the gap and flag the run for comparison.
         *filesystem_coverage_requires_review = true;
         let gap_event = filesystem_notification_gap_event(run_id, *sequence, root, notify_event);
-        storage::append_event(connection, run_id, &gap_event)
-            .map_err(|error| format!("Could not save filesystem coverage-gap event: {error}"))?;
-        passport.observe(&gap_event);
         *sequence = sequence
             .checked_add(1)
             .ok_or_else(|| "Filesystem event sequence exhausted.".to_string())?;
+        enqueue_watch_event(
+            connection,
+            run_id,
+            event_batch,
+            gap_event,
+            passport,
+            batch_stats,
+        )?;
         saved = saved.saturating_add(1);
     }
     let observations = collectors::windows_filesystem::observations_from_event(notify_event, root);
@@ -1295,12 +1450,17 @@ fn persist_filesystem_notification(
             *filesystem_coverage_requires_review = true;
         }
         let event = filesystem_change_event(run_id, *sequence, root, observation);
-        storage::append_event(connection, run_id, &event)
-            .map_err(|error| format!("Could not save filesystem observation: {error}"))?;
-        passport.observe(&event);
         *sequence = sequence
             .checked_add(1)
             .ok_or_else(|| "Filesystem event sequence exhausted.".to_string())?;
+        enqueue_watch_event(
+            connection,
+            run_id,
+            event_batch,
+            event,
+            passport,
+            batch_stats,
+        )?;
         saved = saved.saturating_add(1);
     }
     Ok(saved)
@@ -1409,10 +1569,29 @@ fn run_watch_files(directory: &str, duration_seconds: Option<u64>) -> Result<(),
     let watch_started = std::time::Instant::now();
     let mut stop_reason: Option<&'static str> = None;
     let mut watch_error: Option<String> = None;
-    let mut changes_saved = 0_u64;
+    let mut changes_queued = 0_u64;
     let mut filesystem_coverage_requires_review = false;
+    let mut event_batch = storage::batch::EventBatch::new(storage::batch::DEFAULT_EVENT_BATCH_SIZE)
+        .map_err(|error| error.to_string())?;
+    let mut batch_stats = WatchBatchStats::default();
+    let mut last_batch_flush = Instant::now();
 
     'watch: loop {
+        if last_batch_flush.elapsed() >= WATCH_EVENT_BATCH_FLUSH_INTERVAL {
+            if let Err(error) = flush_watch_event_batch(
+                &mut connection,
+                &run_id,
+                &mut event_batch,
+                &mut passport,
+                &mut batch_stats,
+            ) {
+                watch_error = Some(error);
+                stop_reason = Some("storage error while flushing event batch");
+                break 'watch;
+            }
+            last_batch_flush = Instant::now();
+        }
+
         if stop_requested.load(Ordering::SeqCst) {
             stop_reason = Some("stopped by user");
             break;
@@ -1437,11 +1616,13 @@ fn run_watch_files(directory: &str, duration_seconds: Option<u64>) -> Result<(),
                     &run_id,
                     started_at_ms,
                     &mut connection,
+                    &mut event_batch,
                     &mut passport,
                     &mut sequence,
+                    &mut batch_stats,
                     &mut filesystem_coverage_requires_review,
                 ) {
-                    Ok(saved) => changes_saved = changes_saved.saturating_add(saved as u64),
+                    Ok(queued) => changes_queued = changes_queued.saturating_add(queued as u64),
                     Err(error) => {
                         watch_error = Some(error);
                         stop_reason = Some("storage error");
@@ -1479,11 +1660,13 @@ fn run_watch_files(directory: &str, duration_seconds: Option<u64>) -> Result<(),
                     &run_id,
                     started_at_ms,
                     &mut connection,
+                    &mut event_batch,
                     &mut passport,
                     &mut sequence,
+                    &mut batch_stats,
                     &mut filesystem_coverage_requires_review,
                 ) {
-                    Ok(saved) => changes_saved = changes_saved.saturating_add(saved as u64),
+                    Ok(queued) => changes_queued = changes_queued.saturating_add(queued as u64),
                     Err(error) => {
                         if watch_error.is_none() {
                             watch_error = Some(error);
@@ -1496,28 +1679,78 @@ fn run_watch_files(directory: &str, duration_seconds: Option<u64>) -> Result<(),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
         }
     }
-
-    let summary_event = filesystem_watch_summary_event(
-        &run_id,
-        sequence,
-        &root,
-        &inventory,
-        dropped_events,
-        watch_error.is_some(),
-        filesystem_coverage_requires_review,
-    );
-    if let Err(error) = storage::append_event(&mut connection, &run_id, &summary_event) {
+    let unprocessed_events_at_stop = receiver.try_iter().count();
+    if unprocessed_events_at_stop > 0 {
+        filesystem_coverage_requires_review = true;
         if watch_error.is_none() {
             watch_error = Some(format!(
-                "Could not save filesystem coverage summary: {error}"
+                "{unprocessed_events_at_stop} filesystem notifications remained queued after the drain stopped."
             ));
-            stop_reason = Some("summary persistence error");
+            stop_reason = Some("filesystem notifications left unprocessed");
         }
-    } else {
-        passport.observe(&summary_event);
-        sequence = sequence
-            .checked_add(1)
-            .ok_or_else(|| "Filesystem event sequence exhausted.".to_string())?;
+    }
+
+    if let Err(error) = flush_watch_event_batch_with_retry(
+        &mut connection,
+        &run_id,
+        &mut event_batch,
+        &mut passport,
+        &mut batch_stats,
+    ) {
+        if watch_error.is_none() {
+            watch_error = Some(error);
+            stop_reason = Some("storage error during final batch flush");
+        }
+    }
+
+    if event_batch.is_empty() {
+        let summary_event = filesystem_watch_summary_event(
+            &run_id,
+            sequence,
+            &root,
+            &inventory,
+            dropped_events,
+            unprocessed_events_at_stop,
+            watch_error.is_some(),
+            filesystem_coverage_requires_review,
+        );
+        if let Err(error) = enqueue_watch_event(
+            &mut connection,
+            &run_id,
+            &mut event_batch,
+            summary_event,
+            &mut passport,
+            &mut batch_stats,
+        ) {
+            if watch_error.is_none() {
+                watch_error = Some(format!(
+                    "Could not queue filesystem coverage summary: {error}"
+                ));
+                stop_reason = Some("summary persistence error");
+            }
+        } else {
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| "Filesystem event sequence exhausted.".to_string())?;
+            if let Err(error) = flush_watch_event_batch_with_retry(
+                &mut connection,
+                &run_id,
+                &mut event_batch,
+                &mut passport,
+                &mut batch_stats,
+            ) {
+                if watch_error.is_none() {
+                    watch_error = Some(error);
+                    stop_reason = Some("summary persistence error");
+                }
+            }
+        }
+    } else if watch_error.is_none() {
+        watch_error = Some(format!(
+            "{} events remained buffered after the final flush attempt.",
+            event_batch.len()
+        ));
+        stop_reason = Some("unflushed event batch");
     }
 
     let stop_reason = stop_reason.unwrap_or("stopped by user");
@@ -1543,8 +1776,12 @@ fn run_watch_files(directory: &str, duration_seconds: Option<u64>) -> Result<(),
     println!("Filesystem watch finished: {stop_reason}");
     println!("  Status:                 {terminal_status}");
     println!("  Initial entries:        {}", inventory.entries.len());
-    println!("  Change observations:    {changes_saved}");
-    println!("  Stored events:          {sequence}");
+    println!("  Change observations queued: {changes_queued}");
+    println!(
+        "  Change observations committed: {}",
+        batch_stats.filesystem_changes_saved
+    );
+    println!("  Event sequence reached: {sequence}");
     println!("  Notification queue drops: {dropped_events}");
     println!("  Initial inventory capped: {}", inventory.truncated);
     println!(
