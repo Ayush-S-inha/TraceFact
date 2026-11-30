@@ -16,7 +16,7 @@ static RUN_ID_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 use crate::collectors::Collector;
 #[cfg(windows)]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 #[cfg(windows)]
 use std::net::SocketAddr;
 #[cfg(windows)]
@@ -131,32 +131,193 @@ struct ActiveProcess {
     name: String,
     depth: u32,
     parent_pid: Option<u32>,
+    creation_time_100ns: Option<u64>,
+    tree_membership_verified: bool,
+}
+
+#[cfg(windows)]
+const RETIRED_PROCESS_INSTANCE_LIMIT: usize = 4096;
+#[cfg(windows)]
+const PROCESS_START_FENCE_LIMIT: usize = 8192;
+#[cfg(windows)]
+const PENDING_PROCESS_EXIT_LIMIT: usize = 4096;
+#[cfg(windows)]
+const PROCESS_EXIT_REORDER_WINDOW: Duration = Duration::from_secs(1);
+
+#[cfg(windows)]
+fn process_pid_is_tracked(
+    active: &BTreeMap<u32, ActiveProcess>,
+    retired: &VecDeque<(u32, ActiveProcess)>,
+    pid: u32,
+) -> bool {
+    active.contains_key(&pid) || retired.iter().any(|(retired_pid, _)| *retired_pid == pid)
+}
+
+#[cfg(windows)]
+fn record_process_start_fence(
+    fences: &mut HashMap<u32, u64>,
+    pid: u32,
+    creation_time_100ns: u64,
+) -> Result<(), String> {
+    if let Some(existing) = fences.get_mut(&pid) {
+        // Keep the latest confirmed generation boundary for matching older exits.
+        *existing = (*existing).max(creation_time_100ns);
+        return Ok(());
+    }
+    if fences.len() >= PROCESS_START_FENCE_LIMIT {
+        return Err(format!(
+            "Process start reconciliation reached its {}-PID safety bound.",
+            PROCESS_START_FENCE_LIMIT
+        ));
+    }
+    fences.insert(pid, creation_time_100ns);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn reconcile_process_exit(
+    active: &mut BTreeMap<u32, ActiveProcess>,
+    retired: &mut VecDeque<(u32, ActiveProcess)>,
+    pid: u32,
+    process_name: &str,
+    event_time_100ns: u64,
+    start_fences: &HashMap<u32, u64>,
+) -> Option<(ActiveProcess, bool)> {
+    if let Some(current) = active.get(&pid) {
+        let Some(created) = current.creation_time_100ns else {
+            return None;
+        };
+        if start_fences
+            .get(&pid)
+            .is_some_and(|fence| *fence > created && event_time_100ns >= *fence)
+        {
+            return None;
+        }
+        if event_time_100ns > created {
+            if current.name != process_name {
+                return None;
+            }
+            return active.remove(&pid).map(|process| (process, false));
+        }
+    }
+
+    // A delayed exit can belong to a generation replaced in the PID map.
+    // Never let it remove the newer generation.
+    let current_created = active
+        .get(&pid)
+        .and_then(|process| process.creation_time_100ns);
+    if current_created.is_some_and(|created| event_time_100ns >= created) {
+        return None;
+    }
+
+    let candidate_index = retired
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (retired_pid, process))| {
+            let created = process.creation_time_100ns?;
+            (*retired_pid == pid
+                && process.name == process_name
+                && created < event_time_100ns
+                && current_created.is_none_or(|current| event_time_100ns < current)
+                && start_fences
+                    .get(&pid)
+                    .is_none_or(|fence| event_time_100ns < *fence))
+            .then_some((index, created))
+        })
+        .max_by_key(|(_, created)| *created)
+        .map(|(index, _)| index)?;
+    retired
+        .remove(candidate_index)
+        .map(|(_, process)| (process, true))
+}
+
+#[cfg(windows)]
+fn newer_live_generation_blocks_exit(
+    active: &BTreeMap<u32, ActiveProcess>,
+    retired: &VecDeque<(u32, ActiveProcess)>,
+    pid: u32,
+    live_creation_time_100ns: u64,
+    event_time_100ns: u64,
+) -> bool {
+    let latest_tracked_creation = active
+        .get(&pid)
+        .and_then(|process| process.creation_time_100ns)
+        .into_iter()
+        .chain(retired.iter().filter_map(|(retired_pid, process)| {
+            (*retired_pid == pid)
+                .then_some(process.creation_time_100ns)
+                .flatten()
+        }))
+        .max();
+
+    latest_tracked_creation.is_some_and(|tracked| {
+        live_creation_time_100ns > tracked && event_time_100ns >= live_creation_time_100ns
+    })
+}
+
+#[cfg(windows)]
+fn mark_process_identity_ambiguous(
+    ambiguous_pids: &mut BTreeSet<u32>,
+    pid: u32,
+) -> Result<(), String> {
+    if ambiguous_pids.contains(&pid) {
+        return Ok(());
+    }
+    if ambiguous_pids.len() >= PROCESS_START_FENCE_LIMIT {
+        return Err(format!(
+            "Process identity reconciliation reached its {}-PID safety bound.",
+            PROCESS_START_FENCE_LIMIT
+        ));
+    }
+    ambiguous_pids.insert(pid);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn process_is_same_generation(
+    process: &ActiveProcess,
+    live_creation_time_100ns: Option<u64>,
+) -> bool {
+    process.creation_time_100ns.is_some() && process.creation_time_100ns == live_creation_time_100ns
 }
 
 #[cfg(windows)]
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct NetworkFlowKey {
     pid: u32,
+    process_creation_time_100ns: u64,
     first: SocketAddr,
     second: SocketAddr,
 }
 
 #[cfg(windows)]
 impl NetworkFlowKey {
-    fn new(pid: u32, source: SocketAddr, destination: SocketAddr) -> Self {
-        if source <= destination {
-            Self {
-                pid,
-                first: source,
-                second: destination,
-            }
+    fn new(
+        pid: u32,
+        process_creation_time_100ns: u64,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> Self {
+        let (first, second) = if source <= destination {
+            (source, destination)
         } else {
-            Self {
-                pid,
-                first: destination,
-                second: source,
-            }
+            (destination, source)
+        };
+        Self {
+            pid,
+            process_creation_time_100ns,
+            first,
+            second,
         }
+    }
+
+    fn matches_endpoints(&self, pid: u32, source: SocketAddr, destination: SocketAddr) -> bool {
+        let (first, second) = if source <= destination {
+            (source, destination)
+        } else {
+            (destination, source)
+        };
+        self.pid == pid && self.first == first && self.second == second
     }
 }
 
@@ -165,6 +326,8 @@ impl NetworkFlowKey {
 struct TrackedNetworkFlow {
     target: String,
     process: ActiveProcess,
+    opened_at_100ns: u64,
+    process_exit_time_100ns: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -258,26 +421,109 @@ fn enqueue_watch_event(
 #[cfg(windows)]
 fn cached_process_for_disconnect(
     operation: collectors::windows_network::NetworkOperation,
-    flow_key: &NetworkFlowKey,
+    pid: u32,
+    source: SocketAddr,
+    destination: SocketAddr,
+    event_time_100ns: u64,
+    active_process: Option<&ActiveProcess>,
+    live_creation_time_100ns: Option<u64>,
+    start_fence_100ns: Option<u64>,
     flow_targets: &HashMap<NetworkFlowKey, TrackedNetworkFlow>,
-) -> Option<ActiveProcess> {
+) -> Option<(NetworkFlowKey, TrackedNetworkFlow)> {
     if operation != collectors::windows_network::NetworkOperation::Disconnect {
         return None;
     }
 
     flow_targets
-        .get(flow_key)
-        .map(|tracked_flow| tracked_flow.process.clone())
+        .iter()
+        .filter(|(key, flow)| {
+            key.matches_endpoints(pid, source, destination)
+                && flow.process.creation_time_100ns == Some(key.process_creation_time_100ns)
+                && cached_flow_matches_disconnect(
+                    event_time_100ns,
+                    flow,
+                    active_process,
+                    live_creation_time_100ns,
+                    start_fence_100ns,
+                )
+        })
+        .max_by_key(|(_, flow)| flow.opened_at_100ns)
+        .map(|(key, flow)| (key.clone(), flow.clone()))
+}
+
+#[cfg(windows)]
+fn cached_flow_matches_disconnect(
+    event_time_100ns: u64,
+    flow: &TrackedNetworkFlow,
+    active_process: Option<&ActiveProcess>,
+    live_creation_time_100ns: Option<u64>,
+    start_fence_100ns: Option<u64>,
+) -> bool {
+    if !flow.process.tree_membership_verified {
+        return false;
+    }
+    let Some(flow_created) = flow.process.creation_time_100ns else {
+        return false;
+    };
+    if event_time_100ns < flow.opened_at_100ns || event_time_100ns < flow_created {
+        return false;
+    }
+    let live_is_same_instance = live_creation_time_100ns == Some(flow_created);
+    // A disconnect can be emitted while Windows tears down a socket after its
+    // process has exited. Keep the cached generation usable when an exit was
+    // observed, but require a current process match or a recorded exit.
+    if !live_is_same_instance && flow.process_exit_time_100ns.is_none() {
+        return false;
+    }
+    if start_fence_100ns.is_some_and(|fence| fence > flow_created && event_time_100ns >= fence) {
+        return false;
+    }
+    if live_creation_time_100ns.is_some_and(|live_created| {
+        live_created != flow_created && event_time_100ns >= live_created
+    }) {
+        return false;
+    }
+    if active_process.is_some_and(|current| {
+        current.creation_time_100ns != Some(flow_created)
+            && current
+                .creation_time_100ns
+                .is_some_and(|created| event_time_100ns >= created)
+    }) {
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn note_process_instance_exit(
+    flow_targets: &mut HashMap<NetworkFlowKey, TrackedNetworkFlow>,
+    pid: u32,
+    creation_time_100ns: Option<u64>,
+    exit_time_100ns: u64,
+) {
+    let Some(creation_time_100ns) = creation_time_100ns else {
+        return;
+    };
+    for (key, flow) in flow_targets {
+        if key.pid == pid && flow.process.creation_time_100ns == Some(creation_time_100ns) {
+            flow.process_exit_time_100ns = Some(
+                flow.process_exit_time_100ns
+                    .map_or(exit_time_100ns, |current| current.min(exit_time_100ns)),
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
 fn persist_network_observation(
     observation: collectors::windows_network::NetworkObservation,
     root_pid: u32,
+    root_creation_time_100ns: u64,
     run_id: &str,
     active: &BTreeMap<u32, ActiveProcess>,
-    ignored_pids_until: &mut HashMap<u32, Instant>,
-    unresolved_pids_until: &mut HashMap<u32, Instant>,
+    process_start_fences: &HashMap<u32, u64>,
+    ignored_pids_until: &mut HashMap<u32, (u64, Instant)>,
+    unresolved_pids_until: &mut HashMap<u32, (u64, Instant)>,
     flow_targets: &mut HashMap<NetworkFlowKey, TrackedNetworkFlow>,
     event_batch: &mut storage::batch::EventBatch,
     connection: &mut rusqlite::Connection,
@@ -291,34 +537,87 @@ fn persist_network_observation(
     const NEGATIVE_PID_CACHE_TTL: Duration = Duration::from_secs(2);
 
     let now = Instant::now();
-    ignored_pids_until.retain(|_, expires_at| *expires_at > now);
-    unresolved_pids_until.retain(|_, expires_at| *expires_at > now);
+    ignored_pids_until.retain(|_, (_, expires_at)| *expires_at > now);
+    unresolved_pids_until.retain(|_, (_, expires_at)| *expires_at > now);
 
     let source = SocketAddr::new(observation.source_ip, observation.source_port);
     let destination = SocketAddr::new(observation.destination_ip, observation.destination_port);
-    let flow_key = NetworkFlowKey::new(observation.process_id, source, destination);
+    let Some(event_time_100ns) =
+        collectors::windows_process::unix_ms_to_filetime_100ns(observation.timestamp_ms)
+    else {
+        return Ok(NetworkPersistOutcome::AttributionUnavailable(
+            "The TCP event timestamp could not be reconciled with a process creation time."
+                .to_string(),
+        ));
+    };
+    let live_creation_time_100ns =
+        collectors::windows_process::process_creation_time_100ns(observation.process_id);
 
-    // Windows can report a disconnect after the process exit event. Use the
-    // identity stored with this flow because the active process entry may
-    // already have been removed.
-    let cached_disconnect_process =
-        cached_process_for_disconnect(observation.operation, &flow_key, flow_targets);
+    // A disconnect can arrive after exit. Its cached flow identity is valid
+    // only when the event timestamp belongs to that process generation.
+    let cached_disconnect_flow = cached_process_for_disconnect(
+        observation.operation,
+        observation.process_id,
+        source,
+        destination,
+        event_time_100ns,
+        active.get(&observation.process_id),
+        live_creation_time_100ns,
+        process_start_fences.get(&observation.process_id).copied(),
+        flow_targets,
+    );
+    if observation.operation == NetworkOperation::Disconnect && cached_disconnect_flow.is_none() {
+        return Ok(NetworkPersistOutcome::AttributionUnavailable(
+            "No cached connection identity matches this disconnect timestamp and process generation.".to_string(),
+        ));
+    }
 
-    let process = if let Some(process) = cached_disconnect_process {
-        process
+    let process = if let Some((_, flow)) = &cached_disconnect_flow {
+        flow.process.clone()
     } else if let Some(process) = active.get(&observation.process_id) {
+        if !process.tree_membership_verified {
+            return Ok(NetworkPersistOutcome::AttributionUnavailable(
+                "The active process has unverified process-tree membership.".to_string(),
+            ));
+        }
+        let Some(created) = process.creation_time_100ns else {
+            return Ok(NetworkPersistOutcome::AttributionUnavailable(
+                "The active process has no verified creation time.".to_string(),
+            ));
+        };
+        if event_time_100ns < created
+            || process_start_fences
+                .get(&observation.process_id)
+                .is_some_and(|fence| *fence > created && event_time_100ns >= *fence)
+            || !process_is_same_generation(process, live_creation_time_100ns)
+        {
+            return Ok(NetworkPersistOutcome::AttributionUnavailable(
+                "The TCP event does not match the active process generation for this PID."
+                    .to_string(),
+            ));
+        }
         process.clone()
     } else {
+        let Some(live_created) = live_creation_time_100ns else {
+            return Ok(NetworkPersistOutcome::AttributionUnavailable(
+                "Windows did not expose a creation time for the TCP event PID.".to_string(),
+            ));
+        };
+        if event_time_100ns < live_created {
+            return Ok(NetworkPersistOutcome::AttributionUnavailable(
+                "The TCP event predates the current process generation for this PID.".to_string(),
+            ));
+        }
+
         if ignored_pids_until
             .get(&observation.process_id)
-            .is_some_and(|expires_at| *expires_at > now)
+            .is_some_and(|(created, expires_at)| *created == live_created && *expires_at > now)
         {
             return Ok(NetworkPersistOutcome::Filtered);
         }
-
         if unresolved_pids_until
             .get(&observation.process_id)
-            .is_some_and(|expires_at| *expires_at > now)
+            .is_some_and(|(created, expires_at)| *created == live_created && *expires_at > now)
         {
             return Ok(NetworkPersistOutcome::AttributionUnavailable(
                 "A recent process snapshot failed. Tree membership is still unverified."
@@ -326,17 +625,18 @@ fn persist_network_observation(
             ));
         }
 
-        let member = match collectors::windows_process::identify_process_in_tree(
+        let member = match collectors::windows_process::identify_process_in_tree_for_instance(
             root_pid,
+            root_creation_time_100ns,
             observation.process_id,
         ) {
             Ok(member) => member,
             Err(error) => {
-                // A temporary tree snapshot error must not stop the watch.
-                // Cache the PID briefly to avoid repeating the same lookup for every event.
                 if unresolved_pids_until.len() < 4096 {
-                    unresolved_pids_until
-                        .insert(observation.process_id, now + NEGATIVE_PID_CACHE_TTL);
+                    unresolved_pids_until.insert(
+                        observation.process_id,
+                        (live_created, now + NEGATIVE_PID_CACHE_TTL),
+                    );
                 }
                 return Ok(NetworkPersistOutcome::AttributionUnavailable(
                     error.to_string(),
@@ -346,27 +646,51 @@ fn persist_network_observation(
 
         let Some(member) = member else {
             if ignored_pids_until.len() < 4096 {
-                ignored_pids_until.insert(observation.process_id, now + NEGATIVE_PID_CACHE_TTL);
+                ignored_pids_until.insert(
+                    observation.process_id,
+                    (live_created, now + NEGATIVE_PID_CACHE_TTL),
+                );
             }
             return Ok(NetworkPersistOutcome::Filtered);
         };
+        if !member.tree_membership_verified || member.creation_time_100ns != Some(live_created) {
+            return Ok(NetworkPersistOutcome::AttributionUnavailable(
+                "The process-tree snapshot could not verify the TCP event generation.".to_string(),
+            ));
+        }
 
         ActiveProcess {
             name: member.name,
             depth: member.depth,
             parent_pid: member.parent_pid,
+            creation_time_100ns: member.creation_time_100ns,
+            tree_membership_verified: member.tree_membership_verified,
         }
     };
 
     let target = match observation.operation {
         NetworkOperation::Connect | NetworkOperation::Reconnect => {
             let target = endpoint(observation.destination_ip, observation.destination_port);
+            let Some(process_creation_time_100ns) = process.creation_time_100ns else {
+                return Ok(NetworkPersistOutcome::AttributionUnavailable(
+                    "A TCP connect event has no verified process-instance creation time."
+                        .to_string(),
+                ));
+            };
+            let flow_key = NetworkFlowKey::new(
+                observation.process_id,
+                process_creation_time_100ns,
+                source,
+                destination,
+            );
             if flow_targets.len() < FLOW_CACHE_LIMIT || flow_targets.contains_key(&flow_key) {
                 flow_targets.insert(
                     flow_key,
                     TrackedNetworkFlow {
                         target: target.clone(),
                         process: process.clone(),
+                        opened_at_100ns: event_time_100ns,
+                        process_exit_time_100ns: None,
                     },
                 );
             }
@@ -374,18 +698,35 @@ fn persist_network_observation(
         }
         NetworkOperation::Accept => {
             let target = endpoint(observation.source_ip, observation.source_port);
+            let Some(process_creation_time_100ns) = process.creation_time_100ns else {
+                return Ok(NetworkPersistOutcome::AttributionUnavailable(
+                    "A TCP accept event has no verified process-instance creation time."
+                        .to_string(),
+                ));
+            };
+            let flow_key = NetworkFlowKey::new(
+                observation.process_id,
+                process_creation_time_100ns,
+                source,
+                destination,
+            );
             if flow_targets.len() < FLOW_CACHE_LIMIT || flow_targets.contains_key(&flow_key) {
                 flow_targets.insert(
                     flow_key,
                     TrackedNetworkFlow {
                         target: target.clone(),
                         process: process.clone(),
+                        opened_at_100ns: event_time_100ns,
+                        process_exit_time_100ns: None,
                     },
                 );
             }
             Some(target)
         }
-        NetworkOperation::Disconnect => flow_targets.remove(&flow_key).map(|flow| flow.target),
+        NetworkOperation::Disconnect => cached_disconnect_flow
+            .as_ref()
+            .and_then(|(flow_key, _)| flow_targets.remove(flow_key))
+            .map(|flow| flow.target),
     };
 
     let next_sequence = (*sequence)
@@ -418,7 +759,14 @@ fn persist_network_observation(
             "root_pid": root_pid,
             "parent_pid": process.parent_pid,
             "depth": process.depth,
-            "relationship": relationship
+            "relationship": relationship,
+            "process_instance_id": collectors::windows_process::process_instance_id(
+                observation.process_id,
+                process.creation_time_100ns,
+            ),
+            "process_creation_time_100ns": process.creation_time_100ns,
+            "identity_verified": process.creation_time_100ns.is_some(),
+            "tree_membership_verified": process.tree_membership_verified
         }),
         source: "windows_network_watch".to_string(),
         sensitivity: model::Sensitivity::SystemMetadata,
@@ -467,10 +815,12 @@ fn drain_network_queue(
     receiver: &Receiver<collectors::windows_network::NetworkWatchMessage>,
     disconnected_is_error: bool,
     root_pid: u32,
+    root_creation_time_100ns: u64,
     run_id: &str,
     active: &BTreeMap<u32, ActiveProcess>,
-    ignored_pids_until: &mut HashMap<u32, Instant>,
-    unresolved_pids_until: &mut HashMap<u32, Instant>,
+    process_start_fences: &HashMap<u32, u64>,
+    ignored_pids_until: &mut HashMap<u32, (u64, Instant)>,
+    unresolved_pids_until: &mut HashMap<u32, (u64, Instant)>,
     flow_targets: &mut HashMap<NetworkFlowKey, TrackedNetworkFlow>,
     event_batch: &mut storage::batch::EventBatch,
     connection: &mut rusqlite::Connection,
@@ -502,8 +852,10 @@ fn drain_network_queue(
                         match persist_network_observation(
                             observation,
                             root_pid,
+                            root_creation_time_100ns,
                             run_id,
                             active,
+                            process_start_fences,
                             ignored_pids_until,
                             unresolved_pids_until,
                             flow_targets,
@@ -554,10 +906,13 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     use collectors::windows_network::WindowsNetworkEventWatcher;
     use collectors::windows_process::{
         build_process_exit_event, build_process_lifecycle_event, build_process_watch_summary_event,
-        classify_process_depth, snapshot_process_tree, wait_for_watchers, ProcessWatchControl,
-        ProcessWatchEvent, WindowsProcessEventWatcher, PROCESS_EVENT_QUEUE_CAPACITY,
+        filetime_to_unix_ms, process_creation_time_100ns, process_pid_is_present,
+        snapshot_process_tree, wait_for_watchers, ProcessWatchControl, ProcessWatchEvent,
+        WindowsProcessEventWatcher, PROCESS_EVENT_QUEUE_CAPACITY,
     };
 
+    let requested_root_creation_time_100ns = process_creation_time_100ns(pid)
+        .ok_or_else(|| format!("Could not verify the creation time for root PID {pid}."))?;
     let (started_at_ms, run_id) = new_run_identity("watch", Some(pid))?;
 
     // Register Ctrl+C before creating the run record. A handler setup error
@@ -602,6 +957,21 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
         .find(|event| event.process.pid == pid)
         .ok_or_else(|| format!("Process with PID {pid} was not found."))?;
     let application = root_event.process.executable.clone();
+    let root_creation_time_100ns = root_event
+        .metadata
+        .get("process_creation_time_100ns")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("Could not verify the creation time for root PID {pid}."))?;
+    if root_creation_time_100ns != requested_root_creation_time_100ns {
+        watcher.stop_event_collection();
+        let stop_result = network_watcher.stop();
+        return Err(match stop_result {
+            Ok(()) => format!("Root PID {pid} was reused before the process snapshot completed."),
+            Err(stop_error) => format!(
+                "Root PID {pid} was reused before the process snapshot completed; additionally, {stop_error}"
+            ),
+        });
+    }
 
     let initial_snapshot = model::RuntimeSnapshot {
         schema_version: "0.1".to_string(),
@@ -622,13 +992,21 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
 
     let mut active = BTreeMap::<u32, ActiveProcess>::new();
+    let mut retired_processes = VecDeque::<(u32, ActiveProcess)>::new();
+    let mut retired_process_instances_evicted = 0_usize;
+    let mut reconciled_pid_reuse_events = 0_usize;
+    let mut process_events_unclassified = 0_usize;
+    let mut process_start_fences = HashMap::<u32, u64>::new();
+    let mut ambiguous_process_pids = BTreeSet::<u32>::new();
+    let mut pending_process_exits =
+        VecDeque::<(Instant, collectors::windows_process::ProcessStopTrace)>::new();
     let mut passport = analysis::PassportAccumulator::default();
     let mut sequence = 0_u64;
     let mut network_events_filtered = 0_u64;
     let mut network_attribution_failures = 0_u64;
     let mut first_attribution_error = None;
-    let mut ignored_pids_until = HashMap::<u32, Instant>::new();
-    let mut unresolved_pids_until = HashMap::<u32, Instant>::new();
+    let mut ignored_pids_until = HashMap::<u32, (u64, Instant)>::new();
+    let mut unresolved_pids_until = HashMap::<u32, (u64, Instant)>::new();
     let mut flow_targets = HashMap::<NetworkFlowKey, TrackedNetworkFlow>::new();
     let mut event_batch = storage::batch::EventBatch::new(storage::batch::DEFAULT_EVENT_BATCH_SIZE)
         .map_err(|error| error.to_string())?;
@@ -636,6 +1014,18 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     let mut last_batch_flush = Instant::now();
 
     for event in initial_events {
+        let creation_time_100ns = event
+            .metadata
+            .get("process_creation_time_100ns")
+            .and_then(serde_json::Value::as_u64);
+        if event
+            .metadata
+            .get("tree_membership_verified")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            process_events_unclassified = process_events_unclassified.saturating_add(1);
+        }
         active.insert(
             event.process.pid,
             ActiveProcess {
@@ -647,6 +1037,12 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|depth| u32::try_from(depth).ok())
                     .unwrap_or(0),
+                creation_time_100ns,
+                tree_membership_verified: event
+                    .metadata
+                    .get("tree_membership_verified")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
             },
         );
         passport.observe(&event);
@@ -675,7 +1071,6 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
     let watch_started = Instant::now();
 
     let mut process_event_queue_stopped = false;
-    let mut process_events_unclassified = 0_usize;
     let mut stop_reason: Option<&'static str> = None;
     let mut network_error = None;
 
@@ -688,6 +1083,123 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
             {
                 stop_reason = Some("duration elapsed");
                 stop_requested.store(true, Ordering::SeqCst);
+            }
+
+            while pending_process_exits
+                .front()
+                .is_some_and(|(queued_at, _)| queued_at.elapsed() >= PROCESS_EXIT_REORDER_WINDOW)
+            {
+                let Some((_, event)) = pending_process_exits.pop_front() else {
+                    break;
+                };
+                let Some(event_time_100ns) = event.time_created_100ns else {
+                    process_events_unclassified = process_events_unclassified.saturating_add(1);
+                    continue;
+                };
+                if ambiguous_process_pids.contains(&event.process_id)
+                    || watcher.dropped_start_fence(event.process_id).is_some()
+                {
+                    process_events_unclassified = process_events_unclassified.saturating_add(1);
+                    continue;
+                }
+                if let Some(live_created) = process_creation_time_100ns(event.process_id) {
+                    if newer_live_generation_blocks_exit(
+                        &active,
+                        &retired_processes,
+                        event.process_id,
+                        live_created,
+                        event_time_100ns,
+                    ) {
+                        record_process_start_fence(
+                            &mut process_start_fences,
+                            event.process_id,
+                            live_created,
+                        )?;
+                        process_events_unclassified = process_events_unclassified.saturating_add(1);
+                        continue;
+                    }
+                } else {
+                    match process_pid_is_present(event.process_id) {
+                        Ok(false) => {}
+                        Ok(true) | Err(_) => {
+                            mark_process_identity_ambiguous(
+                                &mut ambiguous_process_pids,
+                                event.process_id,
+                            )?;
+                            process_events_unclassified =
+                                process_events_unclassified.saturating_add(1);
+                            continue;
+                        }
+                    }
+                }
+                let Some(timestamp_ms) = filetime_to_unix_ms(event_time_100ns) else {
+                    process_events_unclassified = process_events_unclassified.saturating_add(1);
+                    continue;
+                };
+                let Some((previous, from_retired_generation)) = reconcile_process_exit(
+                    &mut active,
+                    &mut retired_processes,
+                    event.process_id,
+                    &event.process_name,
+                    event_time_100ns,
+                    &process_start_fences,
+                ) else {
+                    process_events_unclassified = process_events_unclassified.saturating_add(1);
+                    continue;
+                };
+                if !retired_processes
+                    .iter()
+                    .any(|(retired_pid, _)| *retired_pid == event.process_id)
+                {
+                    process_start_fences.remove(&event.process_id);
+                }
+                note_process_instance_exit(
+                    &mut flow_targets,
+                    event.process_id,
+                    previous.creation_time_100ns,
+                    event_time_100ns,
+                );
+                let next_sequence = sequence
+                    .checked_add(1)
+                    .ok_or_else(|| "Process event sequence exhausted.".to_string())?;
+                let relationship = if event.process_id == pid {
+                    "root"
+                } else {
+                    "child"
+                };
+                let runtime_event = build_process_exit_event(
+                    &run_id,
+                    next_sequence,
+                    pid,
+                    timestamp_ms,
+                    &event,
+                    previous.depth,
+                    relationship,
+                    previous.creation_time_100ns,
+                    previous.tree_membership_verified,
+                );
+                sequence = next_sequence;
+                enqueue_watch_event(
+                    &mut connection,
+                    &run_id,
+                    &mut event_batch,
+                    runtime_event,
+                    &mut passport,
+                    &mut batch_stats,
+                )?;
+                if from_retired_generation {
+                    reconciled_pid_reuse_events = reconciled_pid_reuse_events.saturating_add(1);
+                }
+                println!(
+                    "  - process exited: {} (PID {}, exit status {})",
+                    event.process_name, event.process_id, event.exit_status
+                );
+                if event.process_id == pid
+                    && previous.creation_time_100ns == Some(root_creation_time_100ns)
+                {
+                    stop_reason = Some("root process exited");
+                    break 'watch;
+                }
             }
 
             if last_batch_flush.elapsed() >= WATCH_EVENT_BATCH_FLUSH_INTERVAL {
@@ -723,8 +1235,10 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                 network_receiver,
                 true,
                 pid,
+                root_creation_time_100ns,
                 &run_id,
                 &active,
+                &process_start_fences,
                 &mut ignored_pids_until,
                 &mut unresolved_pids_until,
                 &mut flow_targets,
@@ -750,7 +1264,17 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                 match receiver.try_recv() {
                     Ok(event) => Some(event),
                     Err(std::sync::mpsc::TryRecvError::Empty)
-                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if let Some((queued_at, _)) = pending_process_exits.front() {
+                            let remaining =
+                                PROCESS_EXIT_REORDER_WINDOW.saturating_sub(queued_at.elapsed());
+                            if !remaining.is_zero() {
+                                std::thread::sleep(remaining);
+                            }
+                            continue 'watch;
+                        }
+                        None
+                    }
                 }
             } else {
                 match receiver.recv_timeout(Duration::from_millis(250)) {
@@ -768,27 +1292,201 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
 
             match event {
                 ProcessWatchEvent::Start(event) => {
-                    let timestamp_ms =
-                        collectors::windows_process::WindowsProcessCollector::now_ms();
+                    let pid_tracked =
+                        process_pid_is_tracked(&active, &retired_processes, event.process_id);
+                    let parent_tracked = process_pid_is_tracked(
+                        &active,
+                        &retired_processes,
+                        event.parent_process_id,
+                    );
+                    let relevant = pid_tracked || parent_tracked;
 
-                    let depth = active
-                        .get(&event.parent_process_id)
-                        .map(|parent| parent.depth.saturating_add(1))
-                        .or_else(|| {
-                            let processes = collectors::windows_process::WindowsProcessCollector::enumerate_processes().ok()?;
-                            classify_process_depth(&processes, pid, event.process_id)
-                        });
-
-                    let Some(depth) = depth else {
-                        process_events_unclassified = process_events_unclassified.saturating_add(1);
+                    let Some(event_time_100ns) = event.time_created_100ns else {
+                        if relevant {
+                            if pid_tracked {
+                                mark_process_identity_ambiguous(
+                                    &mut ambiguous_process_pids,
+                                    event.process_id,
+                                )?;
+                            }
+                            process_events_unclassified =
+                                process_events_unclassified.saturating_add(1);
+                        }
                         continue 'watch;
                     };
-
-                    if active.contains_key(&event.process_id) {
-                        process_events_unclassified = process_events_unclassified.saturating_add(1);
+                    let Some(created_at_100ns) = process_creation_time_100ns(event.process_id)
+                    else {
+                        if relevant {
+                            if pid_tracked {
+                                mark_process_identity_ambiguous(
+                                    &mut ambiguous_process_pids,
+                                    event.process_id,
+                                )?;
+                            }
+                            process_events_unclassified =
+                                process_events_unclassified.saturating_add(1);
+                        }
+                        continue 'watch;
+                    };
+                    if created_at_100ns > event_time_100ns {
+                        // The currently visible process is newer than this WMI
+                        // notification, so the event cannot identify its generation.
+                        if relevant {
+                            if pid_tracked {
+                                mark_process_identity_ambiguous(
+                                    &mut ambiguous_process_pids,
+                                    event.process_id,
+                                )?;
+                            }
+                            process_events_unclassified =
+                                process_events_unclassified.saturating_add(1);
+                        }
+                        if pid_tracked {
+                            reconciled_pid_reuse_events =
+                                reconciled_pid_reuse_events.saturating_add(1);
+                        }
+                        continue 'watch;
+                    }
+                    if event.process_id == pid {
+                        if created_at_100ns != root_creation_time_100ns {
+                            record_process_start_fence(
+                                &mut process_start_fences,
+                                event.process_id,
+                                created_at_100ns,
+                            )?;
+                            process_events_unclassified =
+                                process_events_unclassified.saturating_add(1);
+                        }
                         continue 'watch;
                     }
 
+                    let active_parent_depth = active
+                        .get(&event.parent_process_id)
+                        .filter(|parent| {
+                            parent.tree_membership_verified
+                                && parent.creation_time_100ns.is_some_and(|parent_created| {
+                                    parent_created < created_at_100ns
+                                        && process_creation_time_100ns(event.parent_process_id)
+                                            == Some(parent_created)
+                                })
+                        })
+                        .map(|parent| parent.depth.saturating_add(1));
+
+                    let depth = if let Some(depth) = active_parent_depth {
+                        Some(depth)
+                    } else {
+                        match collectors::windows_process::identify_process_in_tree_for_instance(
+                            pid,
+                            root_creation_time_100ns,
+                            event.process_id,
+                        ) {
+                            Ok(Some(member))
+                                if member.creation_time_100ns == Some(created_at_100ns)
+                                    && member.parent_pid == Some(event.parent_process_id)
+                                    && member.tree_membership_verified =>
+                            {
+                                Some(member.depth)
+                            }
+                            Ok(None) => {
+                                // The new generation is verified but outside the selected tree.
+                                if pid_tracked {
+                                    record_process_start_fence(
+                                        &mut process_start_fences,
+                                        event.process_id,
+                                        created_at_100ns,
+                                    )?;
+                                    process_events_unclassified =
+                                        process_events_unclassified.saturating_add(1);
+                                }
+                                continue 'watch;
+                            }
+                            Ok(Some(_)) | Err(_) => {
+                                if relevant {
+                                    if pid_tracked {
+                                        mark_process_identity_ambiguous(
+                                            &mut ambiguous_process_pids,
+                                            event.process_id,
+                                        )?;
+                                    }
+                                    process_events_unclassified =
+                                        process_events_unclassified.saturating_add(1);
+                                }
+                                continue 'watch;
+                            }
+                        }
+                    };
+
+                    let Some(depth) = depth else {
+                        continue 'watch;
+                    };
+
+                    if let Some(previous) = active.get(&event.process_id).cloned() {
+                        if previous.creation_time_100ns == Some(created_at_100ns) {
+                            active.insert(
+                                event.process_id,
+                                ActiveProcess {
+                                    name: event.process_name.clone(),
+                                    depth,
+                                    parent_pid: Some(event.parent_process_id)
+                                        .filter(|parent| *parent != 0),
+                                    creation_time_100ns: Some(created_at_100ns),
+                                    tree_membership_verified: true,
+                                },
+                            );
+                            if retired_processes
+                                .iter()
+                                .any(|(retired_pid, _)| *retired_pid == event.process_id)
+                            {
+                                record_process_start_fence(
+                                    &mut process_start_fences,
+                                    event.process_id,
+                                    created_at_100ns,
+                                )?;
+                            }
+                            continue 'watch;
+                        }
+                        if previous
+                            .creation_time_100ns
+                            .is_some_and(|previous_created| previous_created > created_at_100ns)
+                        {
+                            // An older Start notification arrived after the newer
+                            // generation was already tracked; it is stale, not a
+                            // newly reconciled PID reuse.
+                            process_events_unclassified =
+                                process_events_unclassified.saturating_add(1);
+                            continue 'watch;
+                        }
+                        if retired_processes.len() >= RETIRED_PROCESS_INSTANCE_LIMIT {
+                            retired_processes.pop_front();
+                            retired_process_instances_evicted =
+                                retired_process_instances_evicted.saturating_add(1);
+                            process_events_unclassified =
+                                process_events_unclassified.saturating_add(1);
+                        }
+                        if previous
+                            .creation_time_100ns
+                            .is_some_and(|previous_created| previous_created < created_at_100ns)
+                        {
+                            reconciled_pid_reuse_events =
+                                reconciled_pid_reuse_events.saturating_add(1);
+                        }
+                        retired_processes.push_back((event.process_id, previous));
+                    }
+                    if retired_processes
+                        .iter()
+                        .any(|(retired_pid, _)| *retired_pid == event.process_id)
+                    {
+                        record_process_start_fence(
+                            &mut process_start_fences,
+                            event.process_id,
+                            created_at_100ns,
+                        )?;
+                    }
+
+                    let Some(timestamp_ms) = filetime_to_unix_ms(event_time_100ns) else {
+                        process_events_unclassified = process_events_unclassified.saturating_add(1);
+                        continue 'watch;
+                    };
                     let next_sequence = sequence
                         .checked_add(1)
                         .ok_or_else(|| "Process event sequence exhausted.".to_string())?;
@@ -799,6 +1497,7 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                         timestamp_ms,
                         &event,
                         depth,
+                        Some(created_at_100ns),
                     );
                     sequence = next_sequence;
                     enqueue_watch_event(
@@ -815,6 +1514,8 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                             name: event.process_name.clone(),
                             depth,
                             parent_pid: Some(event.parent_process_id).filter(|parent| *parent != 0),
+                            creation_time_100ns: Some(created_at_100ns),
+                            tree_membership_verified: true,
                         },
                     );
 
@@ -824,56 +1525,24 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
                     );
                 }
                 ProcessWatchEvent::Exit(event) => {
-                    let Some(previous) = active.get(&event.process_id).cloned() else {
-                        process_events_unclassified = process_events_unclassified.saturating_add(1);
-                        continue 'watch;
-                    };
-
-                    // Windows identifies the exit by PID and name. ParentProcessId
-                    // may differ from the initial snapshot or be unavailable,
-                    // particularly for the root process.
-                    if previous.name != event.process_name {
-                        process_events_unclassified = process_events_unclassified.saturating_add(1);
+                    let tracked_pid =
+                        process_pid_is_tracked(&active, &retired_processes, event.process_id);
+                    let tracked_parent = process_pid_is_tracked(
+                        &active,
+                        &retired_processes,
+                        event.parent_process_id,
+                    );
+                    let has_reconciliation_history = process_start_fences
+                        .contains_key(&event.process_id)
+                        || watcher.has_dropped_start_fence(event.process_id);
+                    if !tracked_pid && !tracked_parent && !has_reconciliation_history {
                         continue 'watch;
                     }
-
-                    let next_sequence = sequence
-                        .checked_add(1)
-                        .ok_or_else(|| "Process event sequence exhausted.".to_string())?;
-                    let relationship = if event.process_id == pid {
-                        "root"
-                    } else {
-                        "child"
-                    };
-                    let runtime_event = build_process_exit_event(
-                        &run_id,
-                        next_sequence,
-                        pid,
-                        collectors::windows_process::WindowsProcessCollector::now_ms(),
-                        &event,
-                        previous.depth,
-                        relationship,
-                    );
-                    sequence = next_sequence;
-                    enqueue_watch_event(
-                        &mut connection,
-                        &run_id,
-                        &mut event_batch,
-                        runtime_event,
-                        &mut passport,
-                        &mut batch_stats,
-                    )?;
-                    active.remove(&event.process_id);
-
-                    println!(
-                        "  - process exited: {} (PID {}, exit status {})",
-                        event.process_name, event.process_id, event.exit_status
-                    );
-
-                    if event.process_id == pid {
-                        stop_reason = Some("root process exited");
-                        break 'watch;
+                    if pending_process_exits.len() >= PENDING_PROCESS_EXIT_LIMIT {
+                        pending_process_exits.pop_front();
+                        process_events_unclassified = process_events_unclassified.saturating_add(1);
                     }
+                    pending_process_exits.push_back((Instant::now(), event));
                 }
             }
         }
@@ -892,6 +1561,9 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
             None => network_error = Some(message),
         }
     }
+    process_events_unclassified =
+        process_events_unclassified.saturating_add(pending_process_exits.len());
+    pending_process_exits.clear();
 
     let process_event_drops = watcher.stop_event_collection();
     let process_events_queued_at_stop = receiver.try_iter().count();
@@ -906,8 +1578,10 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
         network_watcher.receiver(),
         false,
         pid,
+        root_creation_time_100ns,
         &run_id,
         &active,
+        &process_start_fences,
         &mut ignored_pids_until,
         &mut unresolved_pids_until,
         &mut flow_targets,
@@ -985,6 +1659,7 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
             target: None,
             metadata: serde_json::json!({
                 "root_pid": pid,
+                "root_process_instance_id": collectors::windows_process::process_instance_id(pid, Some(root_creation_time_100ns)),
                 "raw_events_seen": network_diagnostics.raw_events_seen,
                 "tcp_events_decoded": network_diagnostics.tcp_events_decoded,
                 "other_events_decoded": network_diagnostics.other_events_decoded,
@@ -1022,10 +1697,13 @@ fn run_watch(pid: u32, duration_seconds: Option<u64>) -> Result<(), String> {
             &run_id,
             summary_sequence,
             pid,
+            root_creation_time_100ns,
             ended_at_ms,
             process_event_drops,
             process_events_not_persisted_at_stop,
             process_events_unclassified,
+            reconciled_pid_reuse_events,
+            retired_process_instances_evicted,
         );
         sequence = summary_sequence;
         enqueue_watch_event(
@@ -2069,7 +2747,7 @@ mod run_identity_tests {
 
 #[cfg(all(test, windows))]
 mod network_flow_tests {
-    use super::NetworkFlowKey;
+    use super::{ActiveProcess, NetworkFlowKey};
     use std::net::SocketAddr;
 
     #[test]
@@ -2078,8 +2756,8 @@ mod network_flow_tests {
         let right: SocketAddr = "198.51.100.15:443".parse().unwrap();
 
         assert_eq!(
-            NetworkFlowKey::new(1234, left, right),
-            NetworkFlowKey::new(1234, right, left)
+            NetworkFlowKey::new(1234, 100, left, right),
+            NetworkFlowKey::new(1234, 100, right, left)
         );
     }
 
@@ -2089,13 +2767,124 @@ mod network_flow_tests {
         let right: SocketAddr = "198.51.100.15:443".parse().unwrap();
 
         assert_ne!(
-            NetworkFlowKey::new(1234, left, right),
-            NetworkFlowKey::new(5678, left, right)
+            NetworkFlowKey::new(1234, 100, left, right),
+            NetworkFlowKey::new(5678, 100, left, right)
         );
     }
 
     #[test]
-    fn disconnect_can_reuse_process_identity_after_exit() {
+    fn flow_key_is_scoped_to_process_generation_even_when_pid_and_endpoints_match() {
+        let left: SocketAddr = "192.0.2.10:51000".parse().unwrap();
+        let right: SocketAddr = "198.51.100.15:443".parse().unwrap();
+
+        assert_ne!(
+            NetworkFlowKey::new(1234, 100, left, right),
+            NetworkFlowKey::new(1234, 200, left, right)
+        );
+    }
+
+    #[test]
+    fn process_exit_timestamp_is_recorded_only_for_matching_pid_generation() {
+        use super::{note_process_instance_exit, NetworkFlowKey, TrackedNetworkFlow};
+        use std::collections::HashMap;
+
+        let source: SocketAddr = "10.0.0.2:51000".parse().unwrap();
+        let destination: SocketAddr = "198.51.100.15:443".parse().unwrap();
+        let key = NetworkFlowKey::new(1234, 100, source, destination);
+        let process = ActiveProcess {
+            name: "worker.exe".to_string(),
+            depth: 1,
+            parent_pid: Some(10),
+            creation_time_100ns: Some(100),
+            tree_membership_verified: true,
+        };
+        let mut flows = HashMap::from([(
+            key,
+            TrackedNetworkFlow {
+                target: "198.51.100.15:443".to_string(),
+                process,
+                opened_at_100ns: 150,
+                process_exit_time_100ns: None,
+            },
+        )]);
+
+        note_process_instance_exit(&mut flows, 1234, Some(200), 300);
+        assert_eq!(flows.values().next().unwrap().process_exit_time_100ns, None);
+        note_process_instance_exit(&mut flows, 1234, Some(100), 300);
+        assert_eq!(
+            flows.values().next().unwrap().process_exit_time_100ns,
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn old_disconnect_is_rejected_when_pid_has_been_reused() {
+        use super::{cached_flow_matches_disconnect, ActiveProcess, TrackedNetworkFlow};
+
+        let flow = TrackedNetworkFlow {
+            target: "198.51.100.15:443".to_string(),
+            process: ActiveProcess {
+                name: "worker.exe".to_string(),
+                depth: 1,
+                parent_pid: Some(10),
+                creation_time_100ns: Some(100),
+                tree_membership_verified: true,
+            },
+            opened_at_100ns: 150,
+            process_exit_time_100ns: None,
+        };
+        let reused_process = ActiveProcess {
+            name: "worker.exe".to_string(),
+            depth: 1,
+            parent_pid: Some(10),
+            creation_time_100ns: Some(200),
+            tree_membership_verified: true,
+        };
+
+        assert!(!cached_flow_matches_disconnect(
+            250,
+            &flow,
+            Some(&reused_process),
+            Some(200),
+            None
+        ));
+        assert!(!cached_flow_matches_disconnect(
+            175,
+            &flow,
+            Some(&reused_process),
+            Some(200),
+            None
+        ));
+        assert!(!cached_flow_matches_disconnect(
+            149, &flow, None, None, None
+        ));
+        let mut exited_flow = flow.clone();
+        exited_flow.process_exit_time_100ns = Some(190);
+        assert!(cached_flow_matches_disconnect(
+            180,
+            &exited_flow,
+            None,
+            None,
+            None
+        ));
+        assert!(cached_flow_matches_disconnect(
+            191,
+            &exited_flow,
+            None,
+            None,
+            None
+        ));
+        assert!(!cached_flow_matches_disconnect(
+            200,
+            &exited_flow,
+            Some(&reused_process),
+            Some(200),
+            None
+        ));
+    }
+
+    #[test]
+    fn disconnect_selects_the_flow_generation_that_matches_its_timestamp() {
         use super::{
             cached_process_for_disconnect, ActiveProcess, NetworkFlowKey, TrackedNetworkFlow,
         };
@@ -2104,11 +2893,102 @@ mod network_flow_tests {
 
         let source: SocketAddr = "10.0.0.2:51000".parse().unwrap();
         let destination: SocketAddr = "198.51.100.15:443".parse().unwrap();
-        let key = NetworkFlowKey::new(1234, source, destination);
+        let old_key = NetworkFlowKey::new(1234, 100, source, destination);
+        let new_key = NetworkFlowKey::new(1234, 200, source, destination);
+        let mk_flow = |created, opened| TrackedNetworkFlow {
+            target: format!("generation-{created}"),
+            process: ActiveProcess {
+                name: "worker.exe".to_string(),
+                depth: 1,
+                parent_pid: Some(10),
+                creation_time_100ns: Some(created),
+                tree_membership_verified: true,
+            },
+            opened_at_100ns: opened,
+            process_exit_time_100ns: (created == 100).then_some(190),
+        };
+        let flows = HashMap::from([
+            (old_key.clone(), mk_flow(100, 150)),
+            (new_key.clone(), mk_flow(200, 210)),
+        ]);
+        let current = ActiveProcess {
+            name: "worker.exe".to_string(),
+            depth: 1,
+            parent_pid: Some(10),
+            creation_time_100ns: Some(200),
+            tree_membership_verified: true,
+        };
+
+        let old_disconnect = cached_process_for_disconnect(
+            NetworkOperation::Disconnect,
+            1234,
+            source,
+            destination,
+            180,
+            Some(&current),
+            Some(200),
+            Some(200),
+            &flows,
+        )
+        .expect("a pre-reuse disconnect should match the old flow");
+        assert_eq!(old_disconnect.0, old_key);
+
+        let new_disconnect = cached_process_for_disconnect(
+            NetworkOperation::Disconnect,
+            1234,
+            source,
+            destination,
+            220,
+            Some(&current),
+            Some(200),
+            Some(200),
+            &flows,
+        )
+        .expect("a post-reuse disconnect should match the new flow");
+        assert_eq!(new_disconnect.0, new_key);
+    }
+
+    #[test]
+    fn disconnect_requires_a_cached_process_instance() {
+        use super::cached_process_for_disconnect;
+        use crate::collectors::windows_network::NetworkOperation;
+        use std::collections::HashMap;
+
+        let source: SocketAddr = "10.0.0.2:51000".parse().unwrap();
+        let destination: SocketAddr = "198.51.100.15:443".parse().unwrap();
+        let flows = HashMap::new();
+        assert!(cached_process_for_disconnect(
+            NetworkOperation::Disconnect,
+            1234,
+            source,
+            destination,
+            175,
+            None,
+            None,
+            None,
+            &flows,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn disconnect_can_reuse_process_identity_after_exit() {
+        use super::{
+            cached_flow_matches_disconnect, cached_process_for_disconnect, ActiveProcess,
+            NetworkFlowKey, TrackedNetworkFlow,
+        };
+        use crate::collectors::windows_network::NetworkOperation;
+        use std::collections::HashMap;
+
+        let source: SocketAddr = "10.0.0.2:51000".parse().unwrap();
+        let destination: SocketAddr = "198.51.100.15:443".parse().unwrap();
+        let key = NetworkFlowKey::new(1234, 100, source, destination);
         let process = ActiveProcess {
             name: "powershell.exe".to_string(),
             depth: 1,
             parent_pid: Some(5678),
+            creation_time_100ns: Some(100),
+            tree_membership_verified: true,
         };
         let mut flows = HashMap::new();
         flows.insert(
@@ -2116,15 +2996,271 @@ mod network_flow_tests {
             TrackedNetworkFlow {
                 target: "198.51.100.15:443".to_string(),
                 process: process.clone(),
+                opened_at_100ns: 150,
+                process_exit_time_100ns: Some(200),
             },
         );
 
-        let recovered = cached_process_for_disconnect(NetworkOperation::Disconnect, &key, &flows)
-            .expect("the observed flow should retain its process identity");
+        let (recovered_key, recovered) = cached_process_for_disconnect(
+            NetworkOperation::Disconnect,
+            1234,
+            source,
+            destination,
+            175,
+            None,
+            None,
+            None,
+            &flows,
+        )
+        .expect("the observed flow should retain its process identity");
+        assert_eq!(recovered_key, key);
         assert_eq!(flows.get(&key).unwrap().target, "198.51.100.15:443");
-        assert_eq!(recovered.name, "powershell.exe");
-        assert_eq!(recovered.depth, 1);
-        assert_eq!(recovered.parent_pid, Some(5678));
-        assert!(cached_process_for_disconnect(NetworkOperation::Connect, &key, &flows).is_none());
+        assert_eq!(recovered.process.name, "powershell.exe");
+        assert_eq!(recovered.process.depth, 1);
+        assert_eq!(recovered.process.parent_pid, Some(5678));
+        assert!(cached_flow_matches_disconnect(
+            175, &recovered, None, None, None
+        ));
+        assert!(!cached_flow_matches_disconnect(
+            250,
+            &recovered,
+            None,
+            None,
+            Some(200)
+        ));
+        assert!(cached_process_for_disconnect(
+            NetworkOperation::Connect,
+            1234,
+            source,
+            destination,
+            175,
+            None,
+            None,
+            None,
+            &flows,
+        )
+        .is_none());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod process_exit_reconciliation_tests {
+    use super::{reconcile_process_exit, ActiveProcess};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
+
+    fn process(name: &str, created: u64) -> ActiveProcess {
+        ActiveProcess {
+            name: name.to_string(),
+            depth: 1,
+            parent_pid: Some(10),
+            creation_time_100ns: Some(created),
+            tree_membership_verified: true,
+        }
+    }
+
+    #[test]
+    fn a_new_live_pid_generation_blocks_a_late_stop_before_its_start_is_reconciled() {
+        use super::newer_live_generation_blocks_exit;
+
+        let active = BTreeMap::from([(42, process("worker.exe", 100))]);
+        let retired = VecDeque::new();
+        assert!(newer_live_generation_blocks_exit(
+            &active, &retired, 42, 200, 250
+        ));
+        assert!(!newer_live_generation_blocks_exit(
+            &active, &retired, 42, 200, 150
+        ));
+        assert!(!newer_live_generation_blocks_exit(
+            &active, &retired, 42, 100, 250
+        ));
+    }
+
+    #[test]
+    fn a_new_live_generation_is_detected_when_only_retired_history_remains() {
+        use super::newer_live_generation_blocks_exit;
+
+        let active = BTreeMap::new();
+        let retired = VecDeque::from([(42, process("worker.exe", 100))]);
+        assert!(newer_live_generation_blocks_exit(
+            &active, &retired, 42, 200, 250
+        ));
+        assert!(!newer_live_generation_blocks_exit(
+            &active, &retired, 42, 200, 150
+        ));
+    }
+
+    #[test]
+    fn delayed_exit_is_matched_to_retired_pid_generation() {
+        let mut active = BTreeMap::from([(42, process("worker.exe", 200))]);
+        let mut retired = VecDeque::from([(42, process("worker.exe", 100))]);
+        let fences = HashMap::new();
+
+        let (matched, retired_generation) =
+            reconcile_process_exit(&mut active, &mut retired, 42, "worker.exe", 150, &fences)
+                .expect("the older generation should be identifiable");
+
+        assert!(retired_generation);
+        assert_eq!(matched.creation_time_100ns, Some(100));
+        assert_eq!(active.get(&42).unwrap().creation_time_100ns, Some(200));
+    }
+
+    #[test]
+    fn stale_exit_without_history_cannot_remove_the_new_generation() {
+        let mut active = BTreeMap::from([(42, process("worker.exe", 200))]);
+        let mut retired = VecDeque::new();
+        let fences = HashMap::new();
+
+        assert!(
+            reconcile_process_exit(&mut active, &mut retired, 42, "worker.exe", 150, &fences,)
+                .is_none()
+        );
+        assert_eq!(active.get(&42).unwrap().creation_time_100ns, Some(200));
+    }
+
+    #[test]
+    fn a_duplicate_current_generation_exit_cannot_match_an_older_retired_instance() {
+        let mut active = BTreeMap::from([(42, process("worker.exe", 200))]);
+        let mut retired = VecDeque::from([(42, process("worker.exe", 100))]);
+        let fences = HashMap::from([(42, 200)]);
+
+        let _ = reconcile_process_exit(&mut active, &mut retired, 42, "worker.exe", 250, &fences)
+            .expect("the current generation should match");
+        assert!(active.is_empty());
+        assert!(
+            reconcile_process_exit(&mut active, &mut retired, 42, "worker.exe", 250, &fences,)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn current_generation_exit_removes_only_the_current_process() {
+        let mut active = BTreeMap::from([(42, process("worker.exe", 200))]);
+        let mut retired = VecDeque::from([(42, process("worker.exe", 100))]);
+        let fences = HashMap::from([(42, 200)]);
+
+        let (matched, retired_generation) =
+            reconcile_process_exit(&mut active, &mut retired, 42, "worker.exe", 250, &fences)
+                .expect("current generation exit should match");
+        assert!(!retired_generation);
+        assert_eq!(matched.creation_time_100ns, Some(200));
+        assert!(!active.contains_key(&42));
+        assert_eq!(retired.len(), 1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod process_start_fence_tests {
+    use super::{reconcile_process_exit, ActiveProcess};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+    #[test]
+    fn only_selected_or_retired_pids_are_considered_tracked() {
+        use super::process_pid_is_tracked;
+
+        let active = BTreeMap::from([(
+            42,
+            ActiveProcess {
+                name: "worker.exe".to_string(),
+                depth: 1,
+                parent_pid: Some(10),
+                creation_time_100ns: Some(100),
+                tree_membership_verified: true,
+            },
+        )]);
+        let retired = VecDeque::from([(
+            43,
+            ActiveProcess {
+                name: "old.exe".to_string(),
+                depth: 1,
+                parent_pid: Some(10),
+                creation_time_100ns: Some(50),
+                tree_membership_verified: true,
+            },
+        )]);
+        assert!(process_pid_is_tracked(&active, &retired, 42));
+        assert!(process_pid_is_tracked(&active, &retired, 43));
+        assert!(!process_pid_is_tracked(&active, &retired, 44));
+    }
+
+    #[test]
+    fn start_fences_keep_the_latest_confirmed_generation_and_have_a_fixed_bound() {
+        use super::{record_process_start_fence, PROCESS_START_FENCE_LIMIT};
+
+        let mut fences = HashMap::new();
+        record_process_start_fence(&mut fences, 42, 150).unwrap();
+        record_process_start_fence(&mut fences, 42, 200).unwrap();
+        assert_eq!(fences.get(&42), Some(&200));
+        for pid in 1..=PROCESS_START_FENCE_LIMIT as u32 {
+            record_process_start_fence(&mut fences, pid, u64::from(pid)).unwrap();
+        }
+        assert!(record_process_start_fence(
+            &mut fences,
+            PROCESS_START_FENCE_LIMIT as u32 + 1,
+            999_999,
+        )
+        .is_err());
+        assert_eq!(fences.len(), PROCESS_START_FENCE_LIMIT);
+    }
+
+    #[test]
+    fn ambiguous_process_pids_remain_bounded_and_persistently_tainted() {
+        use super::{mark_process_identity_ambiguous, PROCESS_START_FENCE_LIMIT};
+        let mut ambiguous = BTreeSet::new();
+        mark_process_identity_ambiguous(&mut ambiguous, 42).unwrap();
+        mark_process_identity_ambiguous(&mut ambiguous, 42).unwrap();
+        assert_eq!(ambiguous, BTreeSet::from([42]));
+        for pid in 1..=PROCESS_START_FENCE_LIMIT as u32 {
+            mark_process_identity_ambiguous(&mut ambiguous, pid).unwrap();
+        }
+        assert_eq!(ambiguous.len(), PROCESS_START_FENCE_LIMIT);
+        assert!(mark_process_identity_ambiguous(
+            &mut ambiguous,
+            PROCESS_START_FENCE_LIMIT as u32 + 1
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn exit_after_an_unverified_reused_pid_start_does_not_remove_the_old_generation() {
+        let mut active = BTreeMap::from([(
+            42,
+            ActiveProcess {
+                name: "worker.exe".to_string(),
+                depth: 1,
+                parent_pid: Some(10),
+                creation_time_100ns: Some(100),
+                tree_membership_verified: true,
+            },
+        )]);
+        let mut retired = VecDeque::new();
+        let fences = HashMap::from([(42, 150)]);
+        assert!(
+            reconcile_process_exit(&mut active, &mut retired, 42, "worker.exe", 175, &fences,)
+                .is_none()
+        );
+        assert_eq!(active.get(&42).unwrap().creation_time_100ns, Some(100));
+    }
+
+    #[test]
+    fn exit_before_a_reused_pid_start_can_still_match_the_old_generation() {
+        let mut active = BTreeMap::from([(
+            42,
+            ActiveProcess {
+                name: "worker.exe".to_string(),
+                depth: 1,
+                parent_pid: Some(10),
+                creation_time_100ns: Some(100),
+                tree_membership_verified: true,
+            },
+        )]);
+        let mut retired = VecDeque::new();
+        let fences = HashMap::from([(42, 200)]);
+
+        let (matched, retired_generation) =
+            reconcile_process_exit(&mut active, &mut retired, 42, "worker.exe", 150, &fences)
+                .expect("an exit before the new generation should match the old one");
+        assert!(!retired_generation);
+        assert_eq!(matched.creation_time_100ns, Some(100));
+        assert!(active.is_empty());
     }
 }
