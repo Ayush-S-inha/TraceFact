@@ -60,17 +60,7 @@ impl WindowsFileSystemEventWatcher {
 
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-                Ok(event) => match callback_sender.try_send(FileSystemWatchMessage::Event(event)) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        let _ = callback_dropped.try_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |count| Some(count.saturating_add(1)),
-                        );
-                    }
-                    Err(TrySendError::Disconnected(_)) => {}
-                },
+                Ok(event) => queue_file_event(&callback_sender, &callback_dropped, event),
                 Err(error) => {
                     let mut stored = callback_error
                         .lock()
@@ -131,6 +121,18 @@ impl WindowsFileSystemEventWatcher {
 impl Drop for WindowsFileSystemEventWatcher {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn queue_file_event(
+    sender: &SyncSender<FileSystemWatchMessage>,
+    dropped_events: &AtomicUsize,
+    event: Event,
+) {
+    if let Err(TrySendError::Full(_)) = sender.try_send(FileSystemWatchMessage::Event(event)) {
+        let _ = dropped_events.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            Some(count.saturating_add(1))
+        });
     }
 }
 
@@ -319,13 +321,17 @@ fn relative_path(root: &Path, path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        initial_inventory, initial_inventory_with_limit, observations_from_event, relative_path,
+        initial_inventory, initial_inventory_with_limit, observations_from_event, queue_file_event,
+        relative_path, FileSystemWatchMessage, WindowsFileSystemEventWatcher,
     };
     use notify::event::{CreateKind, ModifyKind, RenameMode};
     use notify::{Event, EventKind};
     use std::fs;
+    use std::io::Write;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn temp_directory() -> PathBuf {
         let nonce = SystemTime::now()
@@ -483,8 +489,12 @@ mod tests {
 
         let observations = observations_from_event(&event, &root);
         assert_eq!(observations.len(), 2);
-        assert!(observations.iter().all(|item| item.operation == "renamed"));
-        assert!(observations.iter().all(|item| item.related_path.is_none()));
+        assert!(observations
+            .iter()
+            .all(|entry| entry.operation == "renamed"));
+        assert!(observations
+            .iter()
+            .all(|entry| entry.related_path.is_none()));
 
         fs::remove_dir_all(root).expect("remove test root");
     }
@@ -496,5 +506,101 @@ mod tests {
             relative_path(&root, &root.join("..").join("outside.txt")),
             None
         );
+    }
+
+    #[test]
+    fn full_notification_queue_increments_dropped_count_without_blocking() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let dropped = AtomicUsize::new(0);
+
+        queue_file_event(&sender, &dropped, Event::new(EventKind::Any));
+        queue_file_event(&sender, &dropped, Event::new(EventKind::Any));
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(FileSystemWatchMessage::Event(_))
+        ));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn watcher_reports_create_modify_rename_and_remove_events() {
+        let root = temp_directory();
+        fs::create_dir_all(&root).expect("create watch root");
+        let mut watcher = WindowsFileSystemEventWatcher::start(&root).expect("watch root");
+        let receiver = watcher
+            .take_receiver()
+            .expect("receiver should be available");
+        let old_path = root.join("before.txt");
+        let new_path = root.join("after.txt");
+
+        fs::write(&old_path, b"first write").expect("create watched file");
+        std::thread::sleep(Duration::from_millis(100));
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&old_path)
+            .expect("open watched file");
+        file.write_all(b" second write")
+            .expect("modify watched file");
+        drop(file);
+        std::thread::sleep(Duration::from_millis(100));
+        fs::rename(&old_path, &new_path).expect("rename watched file");
+        std::thread::sleep(Duration::from_millis(100));
+        fs::remove_file(&new_path).expect("remove watched file");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut operations = Vec::new();
+        while Instant::now() < deadline {
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(FileSystemWatchMessage::Event(event)) => {
+                    operations.extend(
+                        observations_from_event(&event, &root)
+                            .into_iter()
+                            .map(|observation| observation.operation),
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let has_create = operations.contains(&"created");
+                    let has_modify = operations.contains(&"modified");
+                    let has_rename = operations.iter().any(|operation| {
+                        matches!(*operation, "renamed" | "renamed_from" | "renamed_to")
+                    });
+                    if has_create && has_modify && has_rename && operations.contains(&"removed") {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        watcher.stop();
+        while let Ok(FileSystemWatchMessage::Event(event)) = receiver.try_recv() {
+            operations.extend(
+                observations_from_event(&event, &root)
+                    .into_iter()
+                    .map(|observation| observation.operation),
+            );
+        }
+        assert_eq!(watcher.dropped_events(), 0);
+        assert!(watcher.first_error().is_none());
+        assert!(
+            operations.contains(&"created"),
+            "create event missing: {operations:?}"
+        );
+        assert!(
+            operations.contains(&"modified"),
+            "modify event missing: {operations:?}"
+        );
+        assert!(
+            operations.iter().any(|operation| {
+                matches!(*operation, "renamed" | "renamed_from" | "renamed_to")
+            }),
+            "rename event missing: {operations:?}"
+        );
+        assert!(
+            operations.contains(&"removed"),
+            "remove event missing: {operations:?}"
+        );
+
+        fs::remove_dir_all(root).expect("remove watch root");
     }
 }

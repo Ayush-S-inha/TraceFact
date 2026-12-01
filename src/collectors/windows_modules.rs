@@ -291,6 +291,25 @@ mod tests {
     use crate::model::{EventType, ProcessIdentity, RuntimeEvent, Sensitivity};
     use std::time::Duration;
 
+    fn process_event(pid: u32) -> RuntimeEvent {
+        RuntimeEvent {
+            id: format!("process-{pid}"),
+            timestamp_ms: 1,
+            event_type: EventType::ProcessObserved,
+            process: ProcessIdentity {
+                pid,
+                executable: "tracefact-test.exe".to_string(),
+                command_line: None,
+                parent_pid: None,
+            },
+            subject: "process".to_string(),
+            target: Some("tracefact-test.exe".to_string()),
+            metadata: serde_json::json!({"depth": 0}),
+            source: "windows_process".to_string(),
+            sensitivity: Sensitivity::SystemMetadata,
+        }
+    }
+
     #[test]
     fn module_name_stops_at_the_utf16_terminator() {
         assert_eq!(
@@ -306,25 +325,46 @@ mod tests {
 
     #[test]
     fn collection_rejects_a_process_list_without_the_requested_root() {
-        let event = RuntimeEvent {
-            id: "process-7".to_string(),
-            timestamp_ms: 1,
-            event_type: EventType::ProcessObserved,
-            process: ProcessIdentity {
-                pid: 7,
-                executable: "example.exe".to_string(),
-                command_line: None,
-                parent_pid: None,
-            },
-            subject: "process".to_string(),
-            target: Some("example.exe".to_string()),
-            metadata: serde_json::json!({"depth": 0}),
-            source: "windows_process".to_string(),
-            sensitivity: Sensitivity::SystemMetadata,
-        };
-
-        let error = collect_for_processes(&[event], 99)
+        let error = collect_for_processes(&[process_event(7)], 99)
             .expect_err("a missing root must not fall back to an unrelated process");
         assert!(error.to_string().contains("root PID 99"));
+    }
+
+    #[test]
+    fn current_process_module_snapshot_records_inventory_coverage() {
+        let pid = std::process::id();
+        let events = collect_for_processes(&[process_event(pid)], pid)
+            .expect("the current process module snapshot should run");
+        let summary = events
+            .iter()
+            .find(|event| event.event_type == EventType::LibraryInventoryStatus)
+            .expect("module coverage summary should be present");
+        assert_eq!(summary.metadata["attempted_processes"], 1);
+        assert_eq!(summary.metadata["completed_processes"], 1);
+        assert!(summary.metadata["observed_modules"].as_u64().unwrap_or(0) > 0);
+        assert!(summary.metadata["complete"].as_bool().unwrap_or(false));
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == EventType::LibraryLoaded));
+    }
+
+    #[test]
+    fn missing_process_module_snapshot_is_reported_as_incomplete() {
+        let events = collect_for_processes(&[process_event(u32::MAX)], u32::MAX)
+            .expect("a module failure should return a coverage record");
+        let summary = events
+            .iter()
+            .find(|event| event.event_type == EventType::LibraryInventoryStatus)
+            .expect("module coverage summary should be present");
+        assert_eq!(summary.metadata["attempted_processes"], 1);
+        assert_eq!(summary.metadata["failed_processes"], 1);
+        assert_eq!(summary.metadata["complete"], false);
+        assert_eq!(
+            summary.metadata["failure_details"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

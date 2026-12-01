@@ -1461,6 +1461,45 @@ mod tests {
         let result = WindowsProcessCollector::select_process_tree(&processes, 99);
         assert!(result.is_err());
     }
+
+    #[test]
+    #[ignore = "requires WMI process-event access; run this test alone"]
+    fn live_wmi_process_start_and_exit_are_observed() {
+        use std::process::Command;
+        let watcher = WindowsProcessEventWatcher::start();
+        wait_for_watchers(&watcher, Duration::from_secs(15))
+            .expect("WMI start and stop subscriptions should become ready");
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 3 127.0.0.1 >NUL"])
+            .spawn()
+            .expect("start child process");
+        let child_pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut saw_start = false;
+        let mut saw_exit = false;
+
+        while std::time::Instant::now() < deadline && !(saw_start && saw_exit) {
+            match watcher.receiver().recv_timeout(Duration::from_millis(250)) {
+                Ok(ProcessWatchEvent::Start(event)) if event.process_id == child_pid => {
+                    assert!(event.time_created_100ns.is_some());
+                    saw_start = true;
+                }
+                Ok(ProcessWatchEvent::Exit(event)) if event.process_id == child_pid => {
+                    assert!(event.time_created_100ns.is_some());
+                    saw_exit = true;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let status = child.wait().expect("wait for child process");
+        watcher.stop_event_collection();
+
+        assert!(status.success(), "child process should exit successfully");
+        assert!(saw_start, "WMI did not report the child start event");
+        assert!(saw_exit, "WMI did not report the child exit event");
+    }
 }
 
 #[cfg(test)]

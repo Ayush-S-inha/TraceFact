@@ -771,4 +771,51 @@ mod tests {
         assert_eq!(supported_operation(TcpOperation::Copy), None);
         assert_eq!(supported_operation(TcpOperation::Unknown), None);
     }
+
+    #[test]
+    #[ignore = "requires Administrator access and an unused Windows network ETW session"]
+    fn live_etw_observes_loopback_tcp_lifecycle() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let mut watcher = WindowsNetworkEventWatcher::start()
+            .expect("ETW session should start in an elevated PowerShell");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept loopback connection");
+            let mut byte = [0_u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let mut client = TcpStream::connect(address).expect("connect to loopback listener");
+        client.write_all(b"x").expect("write loopback byte");
+        drop(client);
+        server.join().expect("loopback server should finish");
+        thread::sleep(Duration::from_millis(300));
+
+        watcher.stop().expect("ETW worker should stop and join");
+        let diagnostics = watcher.diagnostics();
+        let observations: Vec<_> = watcher
+            .receiver()
+            .try_iter()
+            .filter_map(|message| match message {
+                NetworkWatchMessage::Event(event) => Some(event),
+                NetworkWatchMessage::Error(_) => None,
+            })
+            .collect();
+        let process_id = std::process::id();
+
+        assert!(
+            diagnostics.raw_events_seen > 0,
+            "no ETW records reached the worker"
+        );
+        assert!(diagnostics.tcp_events_decoded > 0, "no TCP records decoded");
+        assert!(
+            observations.iter().any(|event| {
+                event.process_id == process_id && event.operation == NetworkOperation::Connect
+            }),
+            "the test process loopback connect was not attributed: {diagnostics:?}"
+        );
+        assert_eq!(diagnostics.stream_error, None);
+    }
 }
