@@ -2,7 +2,7 @@
 
 > See what your software actually does.
 
-TraceFact watches an application while it runs and builds a local record of its behavior. The project is being built so that behavior can be compared with earlier runs and unexpected changes can be investigated.
+TraceFact is a local command-line tool for observing application runtime metadata, saving evidence in SQLite, and comparing later observations with named Runtime Passport baselines.
 
 ## The idea
 
@@ -20,26 +20,29 @@ PROOF
 
 ## Current state
 
-The Windows process collector is working in two modes.
+TraceFact currently provides a CLI and local SQLite storage. The process, TCP, filesystem, and loaded-module collectors described below are Windows-specific. The repository does not currently ship a local HTTP server or a web interface.
 
-`tracefact process <pid>` takes a point in time snapshot of a selected process tree, builds a Runtime Passport, and saves the result to local SQLite storage.
+`tracefact process <pid>` takes a point-in-time snapshot of a selected process tree, including its loaded-module inventory, builds a Runtime Passport, and saves the result locally.
 
-`tracefact watch <pid>` keeps the selected process tree under observation. It records process start and exit events as they happen, saves them to SQLite, and finishes the run with an updated Runtime Passport.
+`tracefact watch <pid>` observes the selected process tree. It records process start and exit events, saves them to SQLite, and finalizes the run with an updated Runtime Passport. The process observer records process IDs, parent process IDs, process names, thread counts, and each process's position in the selected tree. It does not collect command lines. Its WMI event queue holds up to 4,096 lifecycle events; overflow and events left queued at shutdown appear in a process-watch summary. Process-set comparison is skipped when the summary reports loss or when an older run has no summary.
 
-The process observer records process IDs, parent process IDs, process names, thread counts, and the position of each process in the selected tree. It does not collect command lines. Its WMI event queue holds up to 4,096 lifecycle events; overflow and events left queued at shutdown appear in a process-watch summary. Process-set comparison is skipped when the summary reports loss or when an older run has no summary.
+The process-watch command also includes an experimental TCP observer. It records connection metadata for processes in the selected tree, including endpoint addresses and ports. It does not store network payloads. Each finalized process-watch run stores a network coverage summary, including queue drops, incomplete TCP records, attribution outcomes, and persistence counts. Network comparison is skipped unless the summary proves complete coverage. The network observer requires an Administrator PowerShell and remains subject to Windows-specific permission and ETW-session constraints.
 
-The watch command also includes an experimental Windows TCP observer. It records connection metadata for processes in the selected tree, including endpoint addresses and ports. It does not store network payloads. Every finalized process-watch run now stores a network coverage summary, including queue drops, incomplete TCP records, attribution outcomes, and persistence counts. Network comparison is skipped unless the summary proves complete coverage. The network observer requires an Administrator PowerShell and is still being validated on Windows systems.
+`tracefact watch-files <directory> [duration_seconds]` watches a selected directory tree on Windows. It records a bounded initial inventory and later create, modify, rename, and remove notifications. It does not read file contents and cannot attribute file changes to a process. Inventory truncation, unreadable entries, dropped notifications, and ambiguous directory changes are represented as coverage limitations. The absolute selected root is stored in the run metadata; event paths are relative to that root.
 
-Filesystem observation, runtime dependency tracking, comparison, security checks, and the interface are separate stages of the project.
+Named Runtime Passport baselines and deterministic comparison are implemented. `tracefact baseline save` stores a baseline from a completed run. `tracefact compare` compares a later completed run against that baseline when scope, collector provenance, and coverage allow it. Supported observation categories include processes, network targets, filesystem paths, and loaded libraries, subject to each collector's completeness checks. A `not_observed` finding does not prove that behavior stopped.
 
 ## Try it
 
-Build the project with Cargo, then give TraceFact the PID of a running Windows process. The commands below are examples, not one script to paste all at once. For a comparison, use a baseline and a later run of the same application captured in the same observation mode.
+Build the project with Cargo. The commands below are examples; they are not one script to paste all at once. Process, TCP, and selected-directory collection require Windows. For a comparison, capture the baseline and later run using the same observation mode for the same application.
 
 ```text
+tracefact doctor
 tracefact process <pid>
 tracefact watch <pid>
 tracefact watch <pid> --duration 300
+tracefact watch-files "C:\\Path With Spaces\\Folder"
+tracefact watch-files "C:\\Path With Spaces\\Folder" 300
 tracefact history
 tracefact inspect latest
 tracefact export latest tracefact-evidence.json
@@ -51,17 +54,25 @@ tracefact compare "desktop stable" <later_completed_run_id>
 tracefact compare "desktop stable" <later_completed_run_id> comparison.json
 ```
 
-Named Runtime Passport baselines can be saved from completed runs. Baselines retain their source run, observation scope, and coverage limitations. Names are unique without regard to case; saving an existing name fails rather than replacing it. `tracefact compare <baseline_name> <run_id|latest>` compares a completed run against a baseline. Findings link to stored event IDs where possible; add a JSON path to export the report. For a meaningful comparison, capture the baseline and the later run using the same observation mode for the same application. Comparing a snapshot to a watch run produces a scope mismatch, so behavior-set findings are skipped. `latest` selects the latest completed run, which may still be the baseline's source run if you have not recorded another run. The comparison pass covers process names, network targets, files, and loaded libraries only when both runs have matching scopes and complete collector coverage. Process-watch comparisons require a valid queue and reconciliation summary; network-target comparisons require a valid network coverage summary with no dropped, undecodable, unattributed, or unpersisted observations. A run cannot be compared with the baseline's own source run. A `not_observed` finding does not prove behavior stopped.
+The process command saves a point-in-time observation. The process watch command keeps listening until the root process exits or you stop the run with Ctrl+C. The filesystem watch command stops when its duration expires or you stop it with Ctrl+C. The export command writes a standalone JSON evidence bundle for a finalized run and refuses to overwrite an existing path. History lists saved runs and their lifecycle status (`running`, `completed`, `interrupted`, or `failed`). Inspect shows the stored events, final status, and Runtime Passport. A run stopped with Ctrl+C is marked interrupted; a run whose root process exits normally is completed; an observer or persistence error is reported as failed when the final state can be written.
 
-The process command saves a point in time observation. The watch command keeps listening until the root process exits or you stop the run with Ctrl+C. The export command writes a standalone JSON evidence bundle for a finalized run. It refuses to overwrite an existing path. History lists saved runs and their lifecycle status (`running`, `completed`, `interrupted`, or `failed`). Inspect shows the stored events, final status, and Runtime Passport. A run stopped with Ctrl+C is marked interrupted; a run whose root process exits normally is completed; an observer or persistence error is reported as failed when the final state can be written.
+Comparisons require completed runs. Snapshot and watch runs have different observation scopes, so their behavior-set comparisons are skipped. `latest` selects the latest completed run, which may still be the baseline's source run if no later run has been recorded. A run cannot be compared with its own baseline source. Findings link to stored event IDs where possible. The report describes differences in stored observations, not proof of malicious behavior.
 
-The Windows process watcher and TCP observer should be run from an Administrator PowerShell. Windows can reject WMI event subscriptions or kernel network tracing when the process lacks the required permissions. A network tracing session can also fail if another kernel tracing session is already active.
+Run the Windows process watcher and TCP observer from an Administrator PowerShell. Windows may reject WMI event subscriptions or kernel network tracing when the process lacks the required permissions. A network tracing session can also fail if another kernel tracing session is active.
 
 ## Privacy
 
-TraceFact is designed to keep its data on the user's machine. It does not need an account, cloud service, API key, or telemetry. Raw payloads are off by default. The default scope is a process or application selected by the user, not the whole computer.
+TraceFact keeps its database on the user's machine. It does not need an account, cloud service, API key, or telemetry. Application payloads are not collected. Process command lines are not collected. The filesystem watcher does not open or read file contents.
 
-Sensitive values should be filtered at collection time rather than being saved and cleaned up later. An exported evidence file can include process IDs, executable names, and network endpoints; review it before sharing. Missing events are not evidence that a behavior did not occur.
+Stored observations can still contain sensitive metadata:
+- Process IDs, parent process IDs, executable names, and thread counts.
+- Network endpoint addresses and ports.
+- Loaded module names and paths.
+- The absolute selected filesystem root and paths relative to that root.
+
+Evidence, baseline, and comparison exports can contain this metadata. Review exported files before sharing them. File permissions currently follow the operating system's default creation behavior and inherited ACLs; TraceFact does not yet enforce private Unix modes or Windows ACLs. Use a private user profile and restrict export-directory permissions on shared systems.
+
+Missing events are not evidence that a behavior did not occur. Review collector coverage and limitations before treating a Runtime Passport as a complete record.
 
 ## SQLite storage limits
 
@@ -85,26 +96,23 @@ When SQLite returns `SQLITE_FULL`, TraceFact releases its 1 MiB emergency reserv
 
 ## Resource use
 
-TraceFact is meant to stay running without getting in the way. The collectors use bounded queues and inventories, and SQLite now has configurable retention and a page limit.
+The collectors use bounded queues and inventories. The current README resource figures are targets rather than measured guarantees:
 
-The starting targets are roughly:
+* Less than 30 to 50 MB RAM while idle.
+* Less than 1 to 2 percent CPU during normal observation.
 
-* less than 30 to 50 MB RAM while idle
-* less than 1 to 2 percent CPU during normal observation
-
-These numbers are targets. We will measure them on real workloads and adjust the implementation where needed.
+Measure representative workloads before treating these targets as achieved.
 
 ## Project layout
 
 ```text
+.github/
+schema/
 src/
   analysis/
   collectors/
   model/
   storage/
-web/
-schema/
-docs/
 examples/
 demo/
 ```
