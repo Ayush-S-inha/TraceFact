@@ -70,7 +70,7 @@ Stored observations can still contain sensitive metadata:
 - Loaded module names and paths.
 - The absolute selected filesystem root and paths relative to that root.
 
-Evidence, baseline, and comparison exports can contain this metadata. Review exported files before sharing them. File permissions currently follow the operating system's default creation behavior and inherited ACLs; TraceFact does not yet enforce private Unix modes or Windows ACLs. Use a private user profile and restrict export-directory permissions on shared systems.
+Evidence, baseline, and comparison exports can contain this metadata. Review exported files before sharing them. On Linux and macOS, TraceFact restricts its data directory to mode `0700`, the database file to `0600`, and uses a `0077` creation mask for SQLite sidecars, the emergency reserve, and newly created JSON exports. On Windows, TraceFact relies on inherited profile and destination-directory ACLs; it does not rewrite ACLs. Existing export files are not changed.
 
 Missing events are not evidence that a behavior did not occur. Review collector coverage and limitations before treating a Runtime Passport as a complete record.
 
@@ -84,6 +84,8 @@ TraceFact applies two configurable safeguards to its local SQLite database:
 These are starting defaults, not workload guarantees. Measure a representative observation period with `tracefact doctor` and adjust the limits to match the applications and event rates you actually monitor.
 
 Retention never deletes an active run, a run referenced by a named baseline, the latest run, or the latest completed run. Cleanup runs in a transaction and may remove eligible completed history while another run is active; it never deletes that active run. Run reads load the run, Passport, and events within one read transaction. Connections wait up to five seconds after an `SQLITE_BUSY` result before returning a lock error; if a cleanup still cannot commit, its transaction rolls back rather than leaving a partial deletion. If protected runs alone exceed the configured run target, TraceFact keeps them all and reports the actual count in `tracefact doctor`. Saved baselines are never removed by automatic retention. Save a named baseline for any completed run that must remain available as a comparison source.
+
+On Linux, `XDG_DATA_HOME` must be an absolute path. Relative values are rejected rather than placing the database under the current working directory.
 
 Configure the limits with environment variables before starting TraceFact:
 

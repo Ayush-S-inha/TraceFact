@@ -1,4 +1,5 @@
 pub mod batch;
+mod private_permissions;
 
 use std::env;
 use std::error::Error;
@@ -123,14 +124,21 @@ pub fn default_database_path() -> Result<PathBuf, StorageError> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let base = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                home_dir()
-                    .unwrap_or_else(|_| env::temp_dir())
-                    .join(".local")
-                    .join("share")
-            });
+        let base = match env::var_os("XDG_DATA_HOME") {
+            Some(path) => {
+                let path = PathBuf::from(path);
+                if !path.is_absolute() {
+                    return Err(StorageError::InvalidValue(
+                        "XDG_DATA_HOME must be an absolute path".to_string(),
+                    ));
+                }
+                path
+            }
+            None => home_dir()
+                .unwrap_or_else(|_| env::temp_dir())
+                .join(".local")
+                .join("share"),
+        };
         return Ok(base.join("TraceFact").join("tracefact.db"));
     }
 
@@ -140,12 +148,10 @@ pub fn default_database_path() -> Result<PathBuf, StorageError> {
 
 pub fn open_default() -> Result<(Connection, PathBuf), StorageError> {
     let path = default_database_path()?;
-    let parent = path.parent().ok_or_else(|| {
-        StorageError::InvalidValue("default database path has no parent directory".to_string())
-    })?;
-    std::fs::create_dir_all(parent)?;
+    private_permissions::prepare_default_storage(&path)?;
     ensure_storage_reserve(&path);
     let connection = initialize(path.to_string_lossy().as_ref())?;
+    private_permissions::secure_database_file(&path)?;
     Ok((connection, path))
 }
 
@@ -974,8 +980,8 @@ pub fn get_baseline(
         baseline_schema_version,
         name,
         created_at_ms,
-        source_run_id,
         application,
+        source_run_id,
         passport: serde_json::from_str(&passport_json)?,
         scope: serde_json::from_str::<EvidenceScope>(&scope_json)?,
         coverage: serde_json::from_str::<EvidenceCoverage>(&coverage_json)?,
@@ -1198,7 +1204,6 @@ mod tests {
         let transaction = connection.transaction().expect("transaction should start");
         let deleted = prune_runs(&transaction, 1, "new-run", 1).expect("retention should succeed");
         transaction.commit().expect("retention should commit");
-
         assert_eq!(deleted, 1);
         let old_exists: bool = connection
             .query_row(
@@ -1600,7 +1605,7 @@ mod tests {
                 "INSERT INTO runs VALUES ('after-missing-lookup', 'app.exe', 100, 150, '0.1', 'completed')",
                 [],
             )
-            .expect("run should be inserted after lookup");
+            .expect("run should be inserted after the lookup");
         transaction.commit().expect("transaction should commit");
     }
 
