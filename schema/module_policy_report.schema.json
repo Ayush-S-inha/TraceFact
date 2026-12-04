@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TraceFact Loaded-Module Policy Report",
+  "type": "object",
+  "required": [
+    "policy_schema_version",
+    "generated_at_ms",
+    "run_id",
+    "application",
+    "run_status",
+    "overall_status",
+    "collector_inventory_complete",
+    "inventory_complete",
+    "inventory_truncated",
+    "processes_failed",
+    "processes_skipped",
+    "collector_modules_without_paths",
+    "collector_observed_modules",
+    "observed_modules",
+    "modules_without_absolute_paths",
+    "findings",
+    "limitations"
+  ],
+  "properties": {
+    "policy_schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "generated_at_ms": {
+      "type": "integer"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "application": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_status": {
+      "type": "string",
+      "const": "completed"
+    },
+    "overall_status": {
+      "type": "string",
+      "enum": [
+        "review_required",
+        "no_rule_matches",
+        "incomplete"
+      ]
+    },
+    "inventory_complete": {
+      "type": "boolean"
+    },
+    "inventory_truncated": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "processes_failed": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "processes_skipped": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "observed_modules": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "modules_without_absolute_paths": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "collector_modules_without_paths": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "collector_inventory_complete": {
+      "type": "boolean"
+    },
+    "collector_observed_modules": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "required": [
+        "finding_id",
+        "rule_id",
+        "severity",
+        "title",
+        "module_path",
+        "process_executable",
+        "process_pid",
+        "source_event_id",
+        "explanation"
+      ],
+      "properties": {
+        "finding_id": {
+          "type": "string",
+          "pattern": "^P-[0-9]{4,}$"
+        },
+        "rule_id": {
+          "type": "string",
+          "enum": [
+            "MODULE_FROM_DOWNLOADS",
+            "MODULE_FROM_TEMP"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "const": "review"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "module_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "process_executable": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process_pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "source_event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "explanation": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
