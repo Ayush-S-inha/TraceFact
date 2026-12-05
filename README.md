@@ -30,6 +30,8 @@ The process-watch command also includes an experimental TCP observer. It records
 
 `tracefact watch-files <directory> [duration_seconds]` watches a selected directory tree on Windows. It records a bounded initial inventory and later create, modify, rename, and remove notifications. It does not read file contents and cannot attribute file changes to a process. Inventory truncation, unreadable entries, dropped notifications, and ambiguous directory changes are represented as coverage limitations. The absolute selected root is stored in the run metadata; event paths are relative to that root.
 
+`tracefact inspect <run_id|latest> --policy [report.json]` evaluates recorded loaded-module paths against a small set of deterministic review rules. Only completed runs with a module inventory can be checked. The initial rules flag modules under `X:\Users\<user>\Downloads`, `X:\Users\<user>\AppData\Local\Temp`, `X:\Windows\Temp`, or `X:\Temp`, where `X:` is a drive letter. They do not match UNC network shares or similarly named folders elsewhere in a path. Findings link to the original module event and remain review signals; they are not malware verdicts. The report separates the collector's inventory status from path-policy coverage and checks the collector's module count against stored module events. Missing or non-absolute module paths keep policy coverage incomplete, including when no rule matches. `latest` selects the latest completed run of any type; use an explicit process-snapshot run ID when the latest run has no module inventory.
+
 Named Runtime Passport baselines and deterministic comparison are implemented. `tracefact baseline save` stores a baseline from a completed run. `tracefact compare` compares a later completed run against that baseline when scope, collector provenance, and coverage allow it. Supported observation categories include processes, network targets, filesystem paths, and loaded libraries, subject to each collector's completeness checks. A `not_observed` finding does not prove that behavior stopped.
 
 ## Try it
@@ -52,6 +54,8 @@ tracefact baseline inspect "desktop stable"
 tracefact baseline export "desktop stable" desktop-baseline.json
 tracefact compare "desktop stable" <later_completed_run_id>
 tracefact compare "desktop stable" <later_completed_run_id> comparison.json
+tracefact inspect latest --policy
+tracefact inspect <completed_process_run_id> --policy module-policy.json
 ```
 
 The process command saves a point-in-time observation. The process watch command keeps listening until the root process exits or you stop the run with Ctrl+C. The filesystem watch command stops when its duration expires or you stop it with Ctrl+C. The export command writes a standalone JSON evidence bundle for a finalized run and refuses to overwrite an existing path. History lists saved runs and their lifecycle status (`running`, `completed`, `interrupted`, or `failed`). Inspect shows the stored events, final status, and Runtime Passport. A run stopped with Ctrl+C is marked interrupted; a run whose root process exits normally is completed; an observer or persistence error is reported as failed when the final state can be written.
@@ -70,7 +74,7 @@ Stored observations can still contain sensitive metadata:
 - Loaded module names and paths.
 - The absolute selected filesystem root and paths relative to that root.
 
-Evidence, baseline, and comparison exports can contain this metadata. Review exported files before sharing them. On Linux and macOS, TraceFact restricts its data directory to mode `0700`, the database file to `0600`, and uses a `0077` creation mask for SQLite sidecars, the emergency reserve, and newly created JSON exports. On Windows, TraceFact relies on inherited profile and destination-directory ACLs; it does not rewrite ACLs. Existing export files are not changed.
+Evidence, baseline, comparison, and module-policy reports can contain this metadata. Review exported files before sharing them. Module policy checks inspect recorded paths only; they do not verify hashes, signatures, publisher identity, file versions, ACLs, or image contents. Path aliases such as junctions and symbolic links are not resolved by the policy rules. On Linux and macOS, TraceFact restricts its data directory to mode `0700`, the database file to `0600`, and uses a `0077` creation mask for SQLite sidecars, the emergency reserve, and newly created JSON exports. On Windows, TraceFact relies on inherited profile and destination-directory ACLs; it does not rewrite ACLs. Existing export files are not changed.
 
 Missing events are not evidence that a behavior did not occur. Review collector coverage and limitations before treating a Runtime Passport as a complete record.
 
@@ -113,6 +117,8 @@ schema/
 src/
   analysis/
   collectors/
+  commands/
+    policy.rs
   model/
   storage/
 examples/

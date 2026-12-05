@@ -1,5 +1,126 @@
+mod policy;
+
 use crate::{analysis, storage};
 use std::process::ExitCode;
+
+fn run_policy_check(run_id: &str, report_path: Option<&str>) -> Result<(), String> {
+    use std::fs;
+    use std::io::Write;
+
+    let (connection, database_path) = storage::open_default().map_err(|error| error.to_string())?;
+    let resolved_run_id = if run_id == "latest" {
+        storage::latest_completed_run_id(&connection)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "No completed saved runs were found.".to_string())?
+    } else {
+        run_id.to_string()
+    };
+    let run = storage::get_run(&connection, &resolved_run_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("Run {resolved_run_id} was not found."))?;
+    let report = policy::check_run(&run, super::current_unix_ms()?)?;
+
+    println!("TraceFact loaded-module policy check");
+    println!();
+    println!("  Run ID:          {}", report.run_id);
+    println!("  Application:     {}", report.application);
+    println!("  Run status:      {}", report.run_status);
+    println!(
+        "  Collector inventory: {}",
+        if report.collector_inventory_complete {
+            "complete"
+        } else {
+            "incomplete"
+        }
+    );
+    println!(
+        "  Policy path coverage: {}",
+        if report.inventory_complete {
+            "complete"
+        } else {
+            "incomplete"
+        }
+    );
+    println!("  Module events:   {}", report.observed_modules);
+    println!(
+        "  Collector count: {}",
+        report
+            .collector_observed_modules
+            .map_or_else(|| "unknown".to_string(), |count| count.to_string())
+    );
+    println!(
+        "  Paths unresolved: {}",
+        report.modules_without_absolute_paths
+    );
+    println!(
+        "  Collector path gaps: {}",
+        report.collector_modules_without_paths.unwrap_or(0)
+    );
+    println!("  Result:          {}", report.overall_status);
+    println!("  Database:        {}", database_path.display());
+
+    if report.findings.is_empty() {
+        println!();
+        if report.inventory_complete {
+            println!("No configured path rules matched the recorded module paths.");
+        } else {
+            println!("No configured path rules matched the recorded paths, but the module inventory is incomplete.");
+        }
+    } else {
+        println!();
+        println!("Findings");
+        for finding in &report.findings {
+            println!(
+                "  {} [{}] {}",
+                finding.finding_id, finding.severity, finding.title
+            );
+            println!("    Rule:      {}", finding.rule_id);
+            println!("    Module:    {}", finding.module_path);
+            let pid = finding
+                .process_pid
+                .map_or_else(|| "not recorded".to_string(), |value| value.to_string());
+            println!(
+                "    Process:   {} (PID {pid})",
+                finding
+                    .process_executable
+                    .as_deref()
+                    .unwrap_or("not recorded")
+            );
+            println!("    Evidence:  {}", finding.source_event_id);
+            println!("    Reason:    {}", finding.explanation);
+        }
+    }
+
+    println!();
+    println!("Limitations");
+    for limitation in &report.limitations {
+        println!("  - {limitation}");
+    }
+    println!();
+    println!("A path-rule match is a review signal. It is not a malware verdict.");
+
+    if let Some(report_path) = report_path {
+        let json = serde_json::to_vec_pretty(&report)
+            .map_err(|error| format!("Could not serialize module policy report: {error}"))?;
+        let path = std::path::Path::new(report_path);
+        let mut file = policy::create_private_report_file(path).map_err(|error| {
+            format!(
+                "Could not create policy report at {}. Existing files are left untouched: {error}",
+                path.display()
+            )
+        })?;
+        if let Err(error) = file.write_all(&json).and_then(|_| file.write_all(b"\n")) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(format!("Could not write module policy report: {error}"));
+        }
+        println!();
+        println!("Policy report exported to: {}", path.display());
+        println!("Review the report before sharing it. It contains local module paths and process metadata.");
+    }
+
+    Ok(())
+}
 
 pub(super) fn handle_baseline(args: &[String]) -> ExitCode {
     match args {
@@ -200,8 +321,24 @@ pub(super) fn handle_inspect(args: &[String]) -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        [run_id, flag] if flag == "--policy" => match run_policy_check(run_id, None) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("TraceFact policy check failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        [run_id, flag, report_path] if flag == "--policy" => {
+            match run_policy_check(run_id, Some(report_path)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("TraceFact policy check failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         _ => {
-            eprintln!("Usage: tracefact inspect <run_id|latest>");
+            eprintln!("Usage: tracefact inspect <run_id|latest> [--policy [report.json]]");
             ExitCode::FAILURE
         }
     }
@@ -291,6 +428,19 @@ mod stored_command_tests {
         assert_eq!(handle_compare(&extra), ExitCode::FAILURE);
         assert_eq!(handle_compare(&too_many), ExitCode::FAILURE);
         assert_eq!(handle_history(&extra), ExitCode::FAILURE);
+        assert_eq!(
+            handle_inspect(&["run-id".to_string(), "--unexpected".to_string()]),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            handle_inspect(&[
+                "run-id".to_string(),
+                "--policy".to_string(),
+                "out.json".to_string(),
+                "extra".to_string()
+            ]),
+            ExitCode::FAILURE
+        );
     }
 }
 
