@@ -18,13 +18,22 @@
     "collector_observed_modules",
     "observed_modules",
     "modules_without_absolute_paths",
+    "file_evidence_mode",
+    "file_evidence_complete",
+    "file_evidence_checked",
+    "files_present",
+    "files_missing",
+    "paths_not_regular_files",
+    "files_unavailable",
+    "files_not_checked",
+    "module_files",
     "findings",
     "limitations"
   ],
   "properties": {
     "policy_schema_version": {
       "type": "string",
-      "const": "1.0"
+      "const": "1.1"
     },
     "generated_at_ms": {
       "type": "integer"
@@ -49,6 +58,9 @@
         "incomplete"
       ]
     },
+    "collector_inventory_complete": {
+      "type": "boolean"
+    },
     "inventory_complete": {
       "type": "boolean"
     },
@@ -72,11 +84,59 @@
       ],
       "minimum": 0
     },
+    "collector_modules_without_paths": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "collector_observed_modules": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
     "observed_modules": {
       "type": "integer",
       "minimum": 0
     },
     "modules_without_absolute_paths": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "file_evidence_mode": {
+      "type": "string",
+      "enum": [
+        "windows_inspection_time",
+        "unsupported_platform"
+      ]
+    },
+    "file_evidence_complete": {
+      "type": "boolean"
+    },
+    "file_evidence_checked": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files_present": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files_missing": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "paths_not_regular_files": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files_unavailable": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "files_not_checked": {
       "type": "integer",
       "minimum": 0
     },
@@ -94,22 +154,11 @@
       },
       "uniqueItems": true
     },
-    "collector_modules_without_paths": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "minimum": 0
-    },
-    "collector_inventory_complete": {
-      "type": "boolean"
-    },
-    "collector_observed_modules": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "minimum": 0
+    "module_files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/module_file_evidence"
+      }
     }
   },
   "$defs": {
@@ -124,7 +173,10 @@
         "process_executable",
         "process_pid",
         "source_event_id",
-        "explanation"
+        "explanation",
+        "file_evidence_status",
+        "file_size_bytes",
+        "file_modified_at_ms"
       ],
       "properties": {
         "finding_id": {
@@ -135,7 +187,11 @@
           "type": "string",
           "enum": [
             "MODULE_FROM_DOWNLOADS",
-            "MODULE_FROM_TEMP"
+            "MODULE_FROM_TEMP",
+            "MODULE_FILE_MISSING",
+            "MODULE_PATH_NOT_FILE",
+            "MODULE_FILE_EMPTY",
+            "MODULE_FILE_UNAVAILABLE"
           ]
         },
         "severity": {
@@ -170,6 +226,111 @@
         "explanation": {
           "type": "string",
           "minLength": 1
+        },
+        "file_evidence_status": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "present",
+            "missing",
+            "not_regular_file",
+            "unavailable",
+            null
+          ]
+        },
+        "file_size_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "file_modified_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "module_file_evidence": {
+      "type": "object",
+      "required": [
+        "module_path",
+        "process_executable",
+        "process_pid",
+        "source_event_id",
+        "status",
+        "file_size_bytes",
+        "file_modified_at_ms",
+        "error_kind"
+      ],
+      "properties": {
+        "module_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process_executable": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process_pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "source_event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "present",
+            "missing",
+            "not_regular_file",
+            "unavailable",
+            "not_checked"
+          ]
+        },
+        "file_size_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "file_modified_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error_kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "path_missing",
+            "path_not_absolute",
+            "unsupported_path",
+            "unsupported_platform",
+            "not_found",
+            "permission_denied",
+            "io_error",
+            "modified_time_unavailable",
+            null
+          ]
         }
       },
       "additionalProperties": false
