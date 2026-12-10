@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>TraceFact - Runtime evidence</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="TraceFact home"><span class="brand-mark">T</span><span><strong>TraceFact</strong><small>Runtime observability</small></span></a>
+      <nav id="navigation" aria-label="Main navigation">
+        <button class="nav-item active" data-page="dashboard"><span>Overview</span></button>
+        <button class="nav-item" data-page="runs"><span>Runs</span></button>
+        <button class="nav-item" data-page="baselines"><span>Baselines</span></button>
+        <button class="nav-item" data-page="comparison"><span>Comparison</span></button>
+      </nav>
+      <div class="sidebar-bottom"><span class="status-dot"></span><span id="connection-label">Checking local API</span></div>
+    </aside>
+    <main class="main">
+      <header class="topbar"><div><p class="eyebrow">LOCAL EVIDENCE WORKSPACE</p><h1 id="page-title">Overview</h1></div><span class="local-chip">127.0.0.1 only</span></header>
+      <section id="app" aria-live="polite"><div class="loading">Loading TraceFact data...</div></section>
+      <footer>TraceFact stores observations locally. Missing observations do not prove that behaviour did not occur.</footer>
+    </main>
+  </div>
+</body>
+</html>
