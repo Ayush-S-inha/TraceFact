@@ -6,15 +6,34 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
-    runs-on: windows-latest
+    name: Validate on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
 
     steps:
       - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Build TypeScript UI
+        run: |
+          npm install --no-package-lock --no-audit --no-fund
+          npm run build
+        working-directory: web
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -25,5 +44,18 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
 
-      - name: Build
+      - name: Build debug binaries
         run: cargo build --verbose
+
+      - name: Build release binaries
+        run: cargo build --release --bins --verbose
+
+      - name: Run synthetic demo smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\scripts\run_demo.ps1 -Cleanup
+
+      - name: Run synthetic demo smoke test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/run_demo.sh --cleanup
