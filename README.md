@@ -2,7 +2,7 @@
 
 > See what your software actually does.
 
-TraceFact is a local command-line tool for observing application runtime metadata, saving evidence in SQLite, and comparing later observations with named Runtime Passport baselines.
+TraceFact is a local-first runtime observability tool. It observes application runtime metadata, saves evidence in SQLite, and compares later observations with named Runtime Passport baselines. It provides a command-line interface and a local web interface served by its Rust application.
 
 ## The idea
 
@@ -20,7 +20,7 @@ PROOF
 
 ## Current state
 
-TraceFact currently provides a CLI and local SQLite storage. The process, TCP, filesystem, and loaded-module collectors described below are Windows-specific. The repository does not currently ship a local HTTP server or a web interface.
+TraceFact provides a local CLI, SQLite storage, a loopback-only HTTP API, and a TypeScript web interface. The process, TCP, filesystem, and loaded-module collectors described below are Windows-specific. The Ubuntu CI job checks the configured build and automated tests; it does not establish live Linux collector support.
 
 `tracefact process <pid>` takes a point-in-time snapshot of a selected process tree, including its loaded-module inventory, builds a Runtime Passport, and saves the result locally.
 
@@ -37,6 +37,8 @@ The policy report also checks on-disk metadata for supported local Windows modul
 File metadata is checked at policy inspection time, not at module-load time. A file may have moved or changed after the snapshot. The check does not read file contents, calculate hashes, verify digital signatures, identify publishers, inspect PE versions or ACLs, or inspect the image loaded in memory. The module snapshot records which libraries were observed in each process; it does not record loader dependency edges or build an import/dependency graph. Explicit UNC paths are skipped. Drive-letter paths still use Windows filesystem resolution and may refer to mapped volumes or aliased parent directories; review those paths before running policy inspection on untrusted evidence. The check uses non-following metadata for the final path component; parent components and mapped drives still use Windows path resolution. Non-Windows hosts report file metadata inspection as unsupported rather than treating Windows paths as missing.
 
 Named Runtime Passport baselines and deterministic comparison are implemented. `tracefact baseline save` stores a baseline from a completed run. `tracefact compare` compares a later completed run against that baseline when scope, collector provenance, and coverage allow it. Supported observation categories include processes, network targets, filesystem paths, and loaded libraries, subject to each collector's completeness checks. A `not_observed` finding does not prove that behavior stopped.
+
+The local web interface is served by the Rust `tracefact_ui` binary. It provides a dashboard and views for saved runs and their events, Runtime Passports, named baselines, baseline comparisons, and policy results. The server binds to IPv4 loopback on an ephemeral port and prints the local URL at startup. Its HTTP interface is read-only and accepts only `GET` and `HEAD` requests. The interface and API work locally and do not require a cloud service, account, or LLM. Build the TypeScript frontend before starting the UI server.
 
 ## Try it
 
@@ -68,9 +70,49 @@ Comparisons require completed runs. Snapshot and watch runs have different obser
 
 Run the Windows process watcher and TCP observer from an Administrator PowerShell. Windows may reject WMI event subscriptions or kernel network tracing when the process lacks the required permissions. A network tracing session can also fail if another kernel tracing session is active.
 
+Build the TypeScript frontend and start the local web interface from the repository root:
+
+```powershell
+npm --prefix .\web install --no-package-lock --no-audit --no-fund
+npm --prefix .\web run build
+cargo run --bin tracefact_ui
+```
+
+On Linux, use the equivalent paths:
+
+```bash
+npm --prefix ./web install --no-package-lock --no-audit --no-fund
+npm --prefix ./web run build
+cargo run --bin tracefact_ui
+```
+
+The UI server prints a URL similar to `http://127.0.0.1:<port>`. Open the exact URL printed by the process. The port is selected at startup; do not assume a fixed port.
+
+A repeatable synthetic demo creates a temporary local database, saves a sample run, inspects the run, exports an evidence bundle, and calculates its SHA-256 checksum. Build all binaries before running it:
+
+```powershell
+cargo build --bins
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_demo.ps1
+```
+
+Pass `-Cleanup` to the PowerShell script to remove its temporary demo data after the export and checksum are produced.
+
+On Linux:
+
+```bash
+cargo build --bins
+bash ./scripts/run_demo.sh
+```
+
+Pass `--cleanup` to the Bash script to remove its temporary demo data. The demo uses synthetic events; it does not exercise live operating-system collectors. The generated evidence is for demonstrating inspection and export, not for representing observed behavior on the host.
+
+The GitHub Actions workflow at `.github/workflows/rust.yml` runs on pushes and pull requests targeting `main`. Its Windows and Ubuntu matrix builds the TypeScript UI, checks Rust formatting and compilation, runs the Rust tests, builds debug and release binaries, and runs the platform-specific synthetic demo. The workflow declares `contents: read` permissions. Check the Actions tab for the result of each run. A configured Ubuntu job does not mean the Windows-specific collectors are supported on Linux.
+
+
+
 ## Privacy
 
-TraceFact keeps its database on the user's machine. It does not need an account, cloud service, API key, or telemetry. Application payloads are not collected. Process command lines are not collected. The filesystem watcher does not open or read file contents.
+TraceFact keeps its database on the user's machine. It does not need an account, cloud service, API key, or telemetry. Application payloads are not collected. Process command lines are not collected. The filesystem watcher does not open or read file contents. The local UI server binds only to IPv4 loopback and exposes read-only inspection routes; it does not provide a remote service or a write API.
 
 Stored observations can still contain sensitive metadata:
 - Process IDs, parent process IDs, executable names, and thread counts.
@@ -118,14 +160,25 @@ Measure representative workloads before treating these targets as achieved.
 
 ```text
 .github/
+  workflows/
 schema/
+  migrations/
 src/
   analysis/
+  api/
+  bin/
+    tracefact_demo.rs
+    tracefact_ui.rs
   collectors/
   commands/
     policy.rs
   model/
   storage/
+web/
+  src/
+  index.html
+  app.css
+scripts/
 examples/
 demo/
 ```
