@@ -168,6 +168,8 @@ mod tests {
         let parent = root.join("TraceFact");
         let database = parent.join("tracefact.db");
         fs::create_dir_all(&outside).expect("create outside directory");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755))
+            .expect("set outside directory mode before creating symlink");
         symlink(&outside, &parent).expect("create storage-directory symlink");
 
         assert!(prepare_default_storage(&database).is_err());
