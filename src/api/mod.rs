@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -24,6 +24,13 @@ const MAX_QUERY_BYTES: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const MAX_FRONTEND_ASSET_BYTES: usize = 5 * 1024 * 1024;
+
+const FRONTEND_INDEX: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/index.html"));
+const FRONTEND_CSS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/app.css"));
+const FRONTEND_SCRIPT: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/dist/app.js"));
 
 #[derive(Debug)]
 struct HttpRequest {
@@ -68,9 +75,18 @@ impl HttpResponse {
 }
 
 pub fn serve() -> Result<(), String> {
-    let frontend = frontend_paths();
-    if !frontend.index.is_file() || !frontend.css.is_file() || !frontend.script.is_file() {
-        return Err("the frontend is not built. Run `npm install` and `npm run build` in the web directory first.".to_string());
+    let frontend = frontend_assets();
+    if frontend.index.is_empty()
+        || frontend.css.is_empty()
+        || frontend.script.is_empty()
+        || frontend.index.len() > MAX_FRONTEND_ASSET_BYTES
+        || frontend.css.len() > MAX_FRONTEND_ASSET_BYTES
+        || frontend.script.len() > MAX_FRONTEND_ASSET_BYTES
+    {
+        return Err(
+            "the embedded frontend assets are invalid. Build the TypeScript frontend before compiling TraceFact UI."
+                .to_string(),
+        );
     }
 
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -118,18 +134,17 @@ pub fn serve() -> Result<(), String> {
     Ok(())
 }
 
-struct FrontendPaths {
-    index: PathBuf,
-    css: PathBuf,
-    script: PathBuf,
+struct FrontendAssets {
+    index: &'static [u8],
+    css: &'static [u8],
+    script: &'static [u8],
 }
 
-fn frontend_paths() -> FrontendPaths {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web");
-    FrontendPaths {
-        index: root.join("index.html"),
-        css: root.join("app.css"),
-        script: root.join("dist").join("app.js"),
+fn frontend_assets() -> FrontendAssets {
+    FrontendAssets {
+        index: FRONTEND_INDEX,
+        css: FRONTEND_CSS,
+        script: FRONTEND_SCRIPT,
     }
 }
 
@@ -255,7 +270,7 @@ fn is_token_byte(byte: u8) -> bool {
 fn handle_request(
     request: HttpRequest,
     address: SocketAddr,
-    frontend: &FrontendPaths,
+    frontend: &FrontendAssets,
 ) -> HttpResponse {
     if request.method != "GET" && request.method != "HEAD" {
         return HttpResponse::error(
@@ -313,11 +328,11 @@ fn handle_request(
     } else if path == "/api/comparisons" {
         api_comparison(query)
     } else if path == "/" || path == "/index.html" {
-        read_static(&frontend.index, "text/html; charset=utf-8")
+        read_static(frontend.index, "text/html; charset=utf-8")
     } else if path == "/app.css" {
-        read_static(&frontend.css, "text/css; charset=utf-8")
+        read_static(frontend.css, "text/css; charset=utf-8")
     } else if path == "/app.js" {
-        read_static(&frontend.script, "text/javascript; charset=utf-8")
+        read_static(frontend.script, "text/javascript; charset=utf-8")
     } else {
         HttpResponse::error(404, "not_found", "The requested resource was not found.")
     };
@@ -437,32 +452,15 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn read_static(path: &PathBuf, content_type: &'static str) -> HttpResponse {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(value) if value.is_file() && !value.file_type().is_symlink() => value,
-        _ => {
-            return HttpResponse::error(
-                503,
-                "frontend_not_built",
-                "The frontend asset is unavailable.",
-            )
-        }
-    };
-    if metadata.len() > 5 * 1024 * 1024 {
+fn read_static(bytes: &'static [u8], content_type: &'static str) -> HttpResponse {
+    if bytes.len() > MAX_FRONTEND_ASSET_BYTES {
         return HttpResponse::error(
             500,
             "asset_too_large",
             "A frontend asset exceeds the configured size limit.",
         );
     }
-    match std::fs::read(path) {
-        Ok(bytes) => HttpResponse::text(200, content_type, bytes),
-        Err(_) => HttpResponse::error(
-            503,
-            "frontend_not_built",
-            "The frontend asset is unavailable.",
-        ),
-    }
+    HttpResponse::text(200, content_type, bytes.to_vec())
 }
 
 fn api_health() -> HttpResponse {
@@ -1116,7 +1114,7 @@ mod tests {
     #[test]
     fn request_gate_rejects_mutations_and_foreign_origins() {
         let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 43123);
-        let frontend = frontend_paths();
+        let frontend = frontend_assets();
         let mutation = HttpRequest {
             method: "POST".into(),
             target: "/api/health".into(),
@@ -1138,5 +1136,30 @@ mod tests {
             headers: HashMap::from([("host".into(), "localhost:43123".into())]),
         };
         assert_eq!(handle_request(wrong_host, address, &frontend).status, 400);
+    }
+
+    #[test]
+    fn embedded_frontend_assets_are_available_for_standalone_ui() {
+        let frontend = frontend_assets();
+
+        assert!(!frontend.index.is_empty());
+        assert!(!frontend.css.is_empty());
+        assert!(!frontend.script.is_empty());
+        assert!(frontend.index.len() <= MAX_FRONTEND_ASSET_BYTES);
+        assert!(frontend.css.len() <= MAX_FRONTEND_ASSET_BYTES);
+        assert!(frontend.script.len() <= MAX_FRONTEND_ASSET_BYTES);
+
+        let html = std::str::from_utf8(frontend.index).expect("frontend HTML should be UTF-8");
+        assert!(html.contains("/app.css"));
+        assert!(html.contains("/app.js"));
+    }
+
+    #[test]
+    fn static_asset_response_uses_embedded_bytes() {
+        let response = read_static(b"tracefact-asset", "text/plain; charset=utf-8");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "text/plain; charset=utf-8");
+        assert_eq!(response.body, b"tracefact-asset");
     }
 }
