@@ -791,7 +791,16 @@ mod tests {
         client.write_all(b"x").expect("write loopback byte");
         drop(client);
         server.join().expect("loopback server should finish");
-        thread::sleep(Duration::from_millis(300));
+        // ETW real-time buffers have a minimum one-second timed flush interval.
+        // Keep the session alive until the consumer receives a connection event.
+        let event_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < event_deadline {
+            let diagnostics = watcher.diagnostics();
+            if diagnostics.observations_enqueued > 0 || diagnostics.stream_error.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
 
         watcher.stop().expect("ETW worker should stop and join");
         let diagnostics = watcher.diagnostics();
@@ -807,7 +816,7 @@ mod tests {
 
         assert!(
             diagnostics.raw_events_seen > 0,
-            "no ETW records reached the worker"
+            "no ETW records reached the worker: {diagnostics:?}"
         );
         assert!(diagnostics.tcp_events_decoded > 0, "no TCP records decoded");
         assert!(
