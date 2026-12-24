@@ -83,7 +83,14 @@ cargo build --release --bins
 echo "=== Run Linux synthetic demo smoke test ==="
 bash ./scripts/run_demo.sh --cleanup
 
-for file in target/release/tracefact target/release/tracefact_ui LICENSE NOTICE README.md; do
+echo "=== Check recovery confirmation guard ==="
+recovery_output="$(target/release/tracefact_recover packaging-guard-check --not-confirmed 2>&1)" && recovery_status=0 || recovery_status=$?
+if [[ "$recovery_status" -ne 1 ]] || ! grep -Fq 'Recovery requires --confirm-stopped' <<<"$recovery_output"; then
+  echo "The recovery utility did not enforce its --confirm-stopped safety argument." >&2
+  exit 1
+fi
+
+for file in target/release/tracefact target/release/tracefact_recover target/release/tracefact_ui LICENSE NOTICE README.md; do
   if [[ ! -f "$file" ]]; then
     echo "Required release file is missing: $file" >&2
     exit 1
@@ -91,15 +98,17 @@ for file in target/release/tracefact target/release/tracefact_ui LICENSE NOTICE 
 done
 
 cp target/release/tracefact "$stage_root/tracefact"
+cp target/release/tracefact_recover "$stage_root/tracefact_recover"
 cp target/release/tracefact_ui "$stage_root/tracefact_ui"
 cp LICENSE NOTICE README.md "$stage_root/"
 
-cat > "$stage_root/RELEASE_README.txt" <<EOF
-TraceFact $version
+cat > "$stage_root/RELEASE_README.txt" <<'RELEASE_README'
+TraceFact PACKAGE_VERSION
 Linux x86_64 native release package
 
 Files:
 - tracefact: command-line interface
+- tracefact_recover: interrupted-run recovery utility
 - tracefact_ui: local read-only interface with embedded frontend assets
 - LICENSE and NOTICE: project licensing
 - README.md: project overview and usage
@@ -109,6 +118,15 @@ Quick start:
 2. Run: ./tracefact_ui
 3. Open the exact http://127.0.0.1 URL printed by tracefact_ui.
 4. Press Ctrl+C in the UI process to stop the local server.
+
+Interrupted-run recovery:
+- First confirm that the original TraceFact collector process has fully stopped.
+- Run: ./tracefact_recover <run_id> --confirm-stopped
+- The utility preserves stored events, rebuilds the Runtime Passport, and marks
+  the run as interrupted. It does not turn incomplete evidence into a completed
+  run or make it eligible as a completed baseline.
+- Do not run recovery while the original collector is still active. TraceFact
+  cannot independently prove that the original process has stopped.
 
 The UI frontend is embedded in tracefact_ui. Node.js and a web build are not
 required on the target machine.
@@ -126,11 +144,12 @@ Platform and collection boundaries:
 
 This package build runs the automated test suite and synthetic Linux demo smoke
 test. It does not establish Linux live collector support.
-EOF
+RELEASE_README
+sed -i "s/PACKAGE_VERSION/$version/" "$stage_root/RELEASE_README.txt"
 
 (
   cd "$stage_root"
-  for file in LICENSE NOTICE README.md RELEASE_README.txt tracefact tracefact_ui; do
+  for file in LICENSE NOTICE README.md RELEASE_README.txt tracefact tracefact_recover tracefact_ui; do
     sha256sum "$file"
   done
 ) > "$stage_root/SHA256SUMS.txt"
@@ -139,8 +158,8 @@ tar -czf "$archive_path" -C "$stage_root" .
 gzip -t "$archive_path"
 
 archive_entries="$(tar -tzf "$archive_path")"
-for required in "./tracefact" "./tracefact_ui" "./RELEASE_README.txt" "./SHA256SUMS.txt"; do
-  if ! printf '%s\\n' "$archive_entries" | grep -Fxq "$required"; then
+for required in "./tracefact" "./tracefact_recover" "./tracefact_ui" "./RELEASE_README.txt" "./SHA256SUMS.txt"; do
+  if ! printf '%s\n' "$archive_entries" | grep -Fxq "$required"; then
     echo "Release archive is missing required entry: $required" >&2
     exit 1
   fi

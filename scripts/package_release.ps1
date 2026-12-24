@@ -99,8 +99,23 @@ try {
     }
 
     $binaryRoot = Join-Path $repoRoot 'target\release'
-    $requiredFiles = @(
+    $recoveryOutput = @()
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $recoveryOutput = & (Join-Path $binaryRoot 'tracefact_recover.exe') 'packaging-guard-check' '--not-confirmed' 2>&1
+        $recoveryExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    if ($recoveryExit -ne 1 -or (($recoveryOutput -join "`n") -notmatch 'Recovery requires --confirm-stopped')) {
+        throw 'The recovery utility did not enforce its --confirm-stopped safety argument.'
+    }
+
+    $requiredFiles = @( 
         @{ Source = (Join-Path $binaryRoot 'tracefact.exe'); Name = 'tracefact.exe' },
+        @{ Source = (Join-Path $binaryRoot 'tracefact_recover.exe'); Name = 'tracefact_recover.exe' },
         @{ Source = (Join-Path $binaryRoot 'tracefact_ui.exe'); Name = 'tracefact_ui.exe' },
         @{ Source = (Join-Path $repoRoot 'LICENSE'); Name = 'LICENSE' },
         @{ Source = (Join-Path $repoRoot 'NOTICE'); Name = 'NOTICE' },
@@ -123,6 +138,7 @@ Windows x86_64 native release package
 
 Files:
 - tracefact.exe: command-line interface
+- tracefact_recover.exe: interrupted-run recovery utility
 - tracefact_ui.exe: local read-only interface with embedded frontend assets
 - LICENSE and NOTICE: project licensing
 - README.md: project overview and usage
@@ -133,6 +149,15 @@ Quick start:
 3. Run: .\tracefact_ui.exe
 4. Open the exact http://127.0.0.1 URL printed by tracefact_ui.exe.
 5. Press Ctrl+C in the UI process to stop the local server.
+
+Interrupted-run recovery:
+- First confirm that the original TraceFact collector process has fully stopped.
+- Run: .\tracefact_recover.exe <run_id> --confirm-stopped
+- The utility preserves stored events, rebuilds the Runtime Passport, and marks
+  the run as interrupted. It does not turn incomplete evidence into a completed
+  run or make it eligible as a completed baseline.
+- Do not run recovery while the original collector is still active. TraceFact
+  cannot independently prove that the original process has stopped.
 
 The UI frontend is embedded in tracefact_ui.exe. Node.js and a web build are not
 required on the target machine.
@@ -184,7 +209,7 @@ PowerShell in a source checkout to execute those tests.
     $zip = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
     try {
         $entries = @($zip.Entries | ForEach-Object { $_.FullName })
-        foreach ($required in @('tracefact.exe', 'tracefact_ui.exe', 'RELEASE_README.txt', 'SHA256SUMS.txt')) {
+        foreach ($required in @('tracefact.exe', 'tracefact_recover.exe', 'tracefact_ui.exe', 'RELEASE_README.txt', 'SHA256SUMS.txt')) {
             if ($entries -notcontains $required) {
                 throw "Release archive is missing required entry: $required"
             }
