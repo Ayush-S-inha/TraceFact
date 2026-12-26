@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$serverPath = Join-Path $repoRoot 'target\debug\tracefact-ui.exe'
+$serverPath = Join-Path $repoRoot 'target\debug\tracefact_ui.exe'
 $frontendScript = Join-Path $repoRoot 'web\dist\app.js'
 $frontendCss = Join-Path $repoRoot 'web\app.css'
 $frontendHtml = Join-Path $repoRoot 'web\index.html'
@@ -128,7 +128,7 @@ try {
         if ($null -eq $events.events -or $null -eq $events.pagination) {
             throw 'Event endpoint response is missing events or pagination.'
         }
-        Write-Host '[PASS] SQL-paginated events endpoint'
+        Write-Host '[PASS] SQL event pagination endpoint'
         $passed++
 
         Assert-HttpStatus 'Run Passport endpoint' "$base/api/runs/$id/passport" @(200)

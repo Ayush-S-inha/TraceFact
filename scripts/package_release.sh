@@ -108,8 +108,8 @@ Linux x86_64 native release package
 
 Files:
 - tracefact: command-line interface
-- tracefact_recover: interrupted-run recovery utility
-- tracefact_ui: local read-only interface with embedded frontend assets
+- tracefact_recover: recovery utility for interrupted runs
+- tracefact_ui: local interface for read-only inspection with embedded frontend assets
 - LICENSE and NOTICE: project licensing
 - README.md: project overview and usage
 
@@ -119,7 +119,7 @@ Quick start:
 3. Open the exact http://127.0.0.1 URL printed by tracefact_ui.
 4. Press Ctrl+C in the UI process to stop the local server.
 
-Interrupted-run recovery:
+Recovery for interrupted runs:
 - First confirm that the original TraceFact collector process has fully stopped.
 - Run: ./tracefact_recover <run_id> --confirm-stopped
 - The utility preserves stored events, rebuilds the Runtime Passport, and marks
@@ -133,12 +133,12 @@ required on the target machine.
 
 Platform and collection boundaries:
 - This archive contains a native Linux x86_64 build.
-- Process, TCP, filesystem, and loaded-module collectors remain Windows-specific.
+- Process, TCP, filesystem, and module collectors are available only on Windows.
   This build does not claim equivalent Linux live collection.
 - Local storage permissions and access to monitored paths depend on the host user
   and filesystem. Review each run's coverage summary and limitations.
 - Evidence exports may contain process identifiers, executable names, endpoint
-  addresses and ports, loaded-module paths, and selected filesystem paths.
+  addresses and ports, loaded module paths, and selected filesystem paths.
   Inspect exports before sharing them.
 - Missing observations do not prove that behaviour did not occur.
 

@@ -113,7 +113,7 @@ try {
         throw 'The recovery utility did not enforce its --confirm-stopped safety argument.'
     }
 
-    $requiredFiles = @( 
+    $requiredFiles = @(
         @{ Source = (Join-Path $binaryRoot 'tracefact.exe'); Name = 'tracefact.exe' },
         @{ Source = (Join-Path $binaryRoot 'tracefact_recover.exe'); Name = 'tracefact_recover.exe' },
         @{ Source = (Join-Path $binaryRoot 'tracefact_ui.exe'); Name = 'tracefact_ui.exe' },
@@ -138,7 +138,7 @@ Windows x86_64 native release package
 
 Files:
 - tracefact.exe: command-line interface
-- tracefact_recover.exe: interrupted-run recovery utility
+- tracefact_recover.exe: recovery utility for interrupted runs
 - tracefact_ui.exe: local read-only interface with embedded frontend assets
 - LICENSE and NOTICE: project licensing
 - README.md: project overview and usage
@@ -150,7 +150,7 @@ Quick start:
 4. Open the exact http://127.0.0.1 URL printed by tracefact_ui.exe.
 5. Press Ctrl+C in the UI process to stop the local server.
 
-Interrupted-run recovery:
+Recovery for interrupted runs:
 - First confirm that the original TraceFact collector process has fully stopped.
 - Run: .\tracefact_recover.exe <run_id> --confirm-stopped
 - The utility preserves stored events, rebuilds the Runtime Passport, and marks
@@ -164,13 +164,13 @@ required on the target machine.
 
 Platform and collection boundaries:
 - This archive contains a native Windows x86_64 build.
-- Process, TCP, filesystem, and loaded-module collectors are Windows-specific.
+- Process, TCP, filesystem, and module collectors are available only on Windows.
 - Process lifecycle observation uses WMI. Network observation uses Windows ETW
   and may require an elevated PowerShell session and an available ETW session.
 - Access to protected processes and filesystem locations can be restricted by
   Windows permissions. Review each run's coverage summary and limitations.
 - Evidence exports may contain process identifiers, executable names, endpoint
-  addresses and ports, loaded-module paths, and selected filesystem paths.
+  addresses and ports, paths to loaded modules, and selected filesystem paths.
   Inspect exports before sharing them.
 - Missing observations do not prove that behaviour did not occur.
 
