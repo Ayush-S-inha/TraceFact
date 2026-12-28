@@ -1,4 +1,5 @@
 mod policy;
+pub(crate) mod recover;
 
 use crate::{analysis, storage};
 use std::process::ExitCode;

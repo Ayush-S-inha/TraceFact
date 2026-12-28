@@ -9,6 +9,7 @@ pub(super) fn print_help() {
     println!("  tracefact watch-files <directory> [duration_seconds]");
     println!("    Quote directory paths that contain spaces.");
     println!("  tracefact history");
+    println!("  tracefact recover <run_id> --confirm-stopped");
     println!("  tracefact inspect <run_id|latest> [--policy [report.json]]");
     println!("  tracefact export <run_id|latest> <path.json>");
     println!("  tracefact baseline save <name> <run_id|latest>");

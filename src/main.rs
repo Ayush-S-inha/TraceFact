@@ -2657,6 +2657,7 @@ fn main() -> ExitCode {
             }
         },
         Some("inspect") => commands::handle_inspect(&args),
+        Some("recover") => commands::recover::handle_recover(&args),
         Some("export") => commands::handle_export(&args),
         Some("baseline") => commands::handle_baseline(&args),
         Some("compare") => commands::handle_compare(&args),
