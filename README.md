@@ -50,6 +50,14 @@ tracefact inspect <completed_process_run_id> --policy module-policy.json
 
 The process command saves a snapshot. The process watch command keeps listening until the root process exits or you stop the run with Ctrl+C. The filesystem watch command stops when its duration expires or you stop it with Ctrl+C. The export command writes a standalone JSON evidence bundle for a finalized run and refuses to overwrite an existing path. History lists saved runs and their lifecycle status (`running`, `completed`, `interrupted`, or `failed`). Inspect shows the stored events, final status, and Runtime Passport. A run stopped with Ctrl+C is marked interrupted; a run whose root process exits normally is completed; an observer or persistence error is reported as failed when the final state can be written.
 
+Interrupted-run recovery is available through the main CLI:
+
+```text
+tracefact recover <run_id> --confirm-stopped
+```
+
+The exact `--confirm-stopped` flag is an operator assertion that the original TraceFact collector process has stopped. TraceFact cannot independently verify that assertion. Recovery only finalizes an open `running` record with no end timestamp, preserves its stored events, rebuilds its Runtime Passport, and marks the run `interrupted`. Recovered runs remain incomplete evidence and cannot become completed baselines or comparison inputs. The standalone `tracefact_recover <run_id> --confirm-stopped` executable remains available as a compatibility alternative.
+
 Comparisons require completed runs. Snapshot and watch runs have different observation scopes, so comparisons of their behavior sets are skipped. `latest` selects the latest completed run, which may still be the baseline's source run if no later run has been recorded. A run cannot be compared with its own baseline source. Findings link to stored event IDs where possible. The report describes differences in stored observations, not proof of malicious behavior.
 
 Run the Windows process watcher and TCP observer from an Administrator PowerShell. Windows may reject WMI event subscriptions or kernel network tracing when the process lacks the required permissions. A network tracing session can also fail if another kernel tracing session is active.
