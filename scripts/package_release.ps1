@@ -113,6 +113,20 @@ try {
         throw 'The recovery utility did not enforce its --confirm-stopped safety argument.'
     }
 
+    $mainRecoveryOutput = @()
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $mainRecoveryOutput = & (Join-Path $binaryRoot 'tracefact.exe') 'recover' 'packaging-guard-check' 2>&1
+        $mainRecoveryExit = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    if ($mainRecoveryExit -ne 1 -or (($mainRecoveryOutput -join "`n") -notmatch 'Recovery requires --confirm-stopped')) {
+        throw 'The main CLI recovery command did not enforce its --confirm-stopped safety argument.'
+    }
+
     $requiredFiles = @(
         @{ Source = (Join-Path $binaryRoot 'tracefact.exe'); Name = 'tracefact.exe' },
         @{ Source = (Join-Path $binaryRoot 'tracefact_recover.exe'); Name = 'tracefact_recover.exe' },
@@ -151,13 +165,14 @@ Quick start:
 5. Press Ctrl+C in the UI process to stop the local server.
 
 Recovery for interrupted runs:
-- First confirm that the original TraceFact collector process has fully stopped.
-- Run: .\tracefact_recover.exe <run_id> --confirm-stopped
-- The utility preserves stored events, rebuilds the Runtime Passport, and marks
-  the run as interrupted. It does not turn incomplete evidence into a completed
-  run or make it eligible as a completed baseline.
-- Do not run recovery while the original collector is still active. TraceFact
-  cannot independently prove that the original process has stopped.
+- Main CLI: .\tracefact.exe recover <run_id> --confirm-stopped
+- Standalone alternative: .\tracefact_recover.exe <run_id> --confirm-stopped
+- The confirmation flag is an operator assertion. TraceFact cannot independently
+  verify that the original collector process has stopped.
+- Recovery preserves stored events, rebuilds the Runtime Passport, and marks
+  the run interrupted. It does not make incomplete evidence a completed run or
+  make it eligible as a completed baseline.
+- Do not run recovery while the original collector is still active.
 
 The UI frontend is embedded in tracefact_ui.exe. Node.js and a web build are not
 required on the target machine.

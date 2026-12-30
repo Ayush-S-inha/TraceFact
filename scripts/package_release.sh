@@ -90,6 +90,13 @@ if [[ "$recovery_status" -ne 1 ]] || ! grep -Fq 'Recovery requires --confirm-sto
   exit 1
 fi
 
+echo "=== Check main CLI recovery confirmation guard ==="
+main_recovery_output="$(target/release/tracefact recover packaging-guard-check 2>&1)" && main_recovery_status=0 || main_recovery_status=$?
+if [[ "$main_recovery_status" -ne 1 ]] || ! grep -Fq 'Recovery requires --confirm-stopped' <<<"$main_recovery_output"; then
+  echo "The main CLI recovery command did not enforce its --confirm-stopped safety argument." >&2
+  exit 1
+fi
+
 for file in target/release/tracefact target/release/tracefact_recover target/release/tracefact_ui LICENSE NOTICE README.md; do
   if [[ ! -f "$file" ]]; then
     echo "Required release file is missing: $file" >&2
@@ -120,13 +127,14 @@ Quick start:
 4. Press Ctrl+C in the UI process to stop the local server.
 
 Recovery for interrupted runs:
-- First confirm that the original TraceFact collector process has fully stopped.
-- Run: ./tracefact_recover <run_id> --confirm-stopped
-- The utility preserves stored events, rebuilds the Runtime Passport, and marks
-  the run as interrupted. It does not turn incomplete evidence into a completed
-  run or make it eligible as a completed baseline.
-- Do not run recovery while the original collector is still active. TraceFact
-  cannot independently prove that the original process has stopped.
+- Main CLI: ./tracefact recover <run_id> --confirm-stopped
+- Standalone alternative: ./tracefact_recover <run_id> --confirm-stopped
+- The confirmation flag is an operator assertion. TraceFact cannot independently
+  verify that the original collector process has stopped.
+- Recovery preserves stored events, rebuilds the Runtime Passport, and marks
+  the run interrupted. It does not make incomplete evidence a completed run or
+  make it eligible as a completed baseline.
+- Do not run recovery while the original collector is still active.
 
 The UI frontend is embedded in tracefact_ui. Node.js and a web build are not
 required on the target machine.
