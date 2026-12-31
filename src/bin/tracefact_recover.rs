@@ -2,10 +2,10 @@
 mod analysis;
 #[path = "../model/mod.rs"]
 mod model;
-#[path = "../storage/mod.rs"]
-mod storage;
 #[path = "../commands/recover.rs"]
 mod recovery;
+#[path = "../storage/mod.rs"]
+mod storage;
 
 use std::process::ExitCode;
 
@@ -184,6 +184,35 @@ mod tests {
             .expect("run should exist");
 
         assert!(error.contains("invalid stored metadata"));
+        assert_eq!(stored.status, "running");
+        assert_eq!(stored.ended_at_ms, None);
+        assert_eq!(stored.passport.generated_at_ms, 1_000);
+    }
+
+    #[test]
+    fn recovery_keeps_run_open_when_parent_pid_metadata_is_malformed() {
+        let mut connection = storage::initialize(":memory:").expect("database should initialize");
+        running_run(&mut connection, "malformed-parent-pid-run");
+        storage::append_event(
+            &mut connection,
+            "malformed-parent-pid-run",
+            &process_event(),
+        )
+        .expect("event should persist");
+        connection
+            .execute(
+                "UPDATE events SET metadata_json = ?1 WHERE event_id = ?2",
+                [r#"{"parent_pid":"42"}"#, "recovery-event-1"],
+            )
+            .expect("test event metadata should be changed");
+
+        let error = recover_run(&mut connection, "malformed-parent-pid-run", 2_000)
+            .expect_err("invalid parent PID metadata must prevent recovery");
+        let stored = get_run(&connection, "malformed-parent-pid-run")
+            .expect("run should be readable")
+            .expect("run should exist");
+
+        assert!(error.contains("parent_pid"));
         assert_eq!(stored.status, "running");
         assert_eq!(stored.ended_at_ms, None);
         assert_eq!(stored.passport.generated_at_ms, 1_000);
