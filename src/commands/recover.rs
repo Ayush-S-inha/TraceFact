@@ -7,7 +7,7 @@ use std::env;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) fn handle_recover(args: &[String]) -> ExitCode {
+pub(crate) fn handle_recover(args: &[String]) -> ExitCode {
     run_recovery(args, "tracefact recover")
 }
 
@@ -162,10 +162,23 @@ fn rebuild_passport(run: &StoredRun, generated_at_ms: i64) -> Result<RuntimePass
         {
             continue;
         }
-        let parent_pid = metadata
-            .get("parent_pid")
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok());
+        let parent_pid = match metadata.get("parent_pid") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let parent_pid = value.as_u64().ok_or_else(|| {
+                    format!(
+                        "event {} contains invalid parent_pid metadata; expected an unsigned 32-bit integer",
+                        event.event_id
+                    )
+                })?;
+                Some(u32::try_from(parent_pid).map_err(|_| {
+                    format!(
+                        "event {} contains out-of-range parent_pid metadata; expected an unsigned 32-bit integer",
+                        event.event_id
+                    )
+                })?)
+            }
+        };
 
         let runtime_event = RuntimeEvent {
             id: event.event_id.clone(),
