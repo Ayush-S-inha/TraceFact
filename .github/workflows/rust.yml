@@ -39,16 +39,16 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Check compilation
-        run: cargo check --verbose
+        run: cargo check --all-targets --locked --verbose
 
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
       - name: Build debug binaries
-        run: cargo build --verbose
+        run: cargo build --locked --verbose
 
       - name: Build release binaries
-        run: cargo build --release --bins --verbose
+        run: cargo build --locked --release --bins --verbose
 
       - name: Run synthetic demo smoke test (Windows)
         if: runner.os == 'Windows'
